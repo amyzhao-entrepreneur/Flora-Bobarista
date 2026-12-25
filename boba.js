@@ -86,7 +86,8 @@ const hex = s => [1, 3, 5].map(i => parseInt(s.slice(i, i + 2), 16) / 255);
 const curve = Float32Array.from({ length: 1025 }, (_, i) => { const v = i / 1024; return v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055; });
 const css = (c, light = 1, warm = [1, 1, 1]) => `rgb(${c.map((v, i) => Math.round(Math.min(1, curve[Math.round(clamp(v) * 1024)] * light * warm[i]) * 255)).join()})`;
 /// Syrup and drizzle the way the light falls on them, a little deeper than their plain color.
-const syrupy = (s, k, more = 0.016) => css(hex(s).map((v, i) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4) * k * [1, 0.92, 0.88][i] + more));
+const plain = s => hex(s).map(v => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+const syrupy = (s, k, more = 0.016) => css(plain(s).map((v, i) => v * k * [1, 0.92, 0.88][i] + more));
 
 function tone(l, t, magic) {
   let { deep, base, light } = l;
@@ -151,6 +152,9 @@ class Boba {
     this.pieces = d.pieces.map(p => { const k = book.toppings[p.kind]; return k && { ...p, r: k.r, pic: need(P["topping:" + k.id]) }; }).filter(p => p && p.pic);
     this.ice = d.ice.map(p => { const k = book.ices[p.kind]; return k && { ...p, pic: need(P["ice:" + k.id]) }; }).filter(p => p && p.pic);
     this.syrups = d.syrups.map(s => ({ color: book.syrups[s.kind], points: s.points })).filter(s => s.color && s.points.length);
+    // what the syrup does to the tea when it melts: its color, and how much of it there is
+    const much = this.syrups.map(s => s.points.reduce((sum, q, i, all) => sum + (i ? Math.min(0.3, Math.hypot(0.5 * (q[0] - all[i - 1][0]), q[1] - all[i - 1][1])) : 0.04) * q[2], 0)), all = much.reduce((a, b) => a + b, 0);
+    this.sweet = all && { share: Math.min(0.36, all * 0.1), color: this.syrups.reduce((c, s, i) => c.map((v, j) => v + plain(s.color)[j] * much[i] / all), [0, 0, 0]) };
     const cream = d.cream && book.creams[d.cream.key];
     this.cream = cream && { ...d.cream, style: cream.style, pic: need(P[`cream:${cream.id}:${shape.id}:${d.cream.view}`]) };
     if (this.cream && !this.cream.pic) this.cream = null;
@@ -203,6 +207,8 @@ class Boba {
     this.slots = this.pieces.map(p => [p.x, p.y, p.z]);
     this.ice.forEach((c, i) => { c.away = 0.5 + 0.45 * (i + 0.5) / this.ice.length; });
   }
+  /// How much of the syrup is in the tea by now.
+  get melted() { return this.sweet ? smooth(0.03, 0.5, this.sipped) : 0; }
   level(p = this.sipped) { return this.full * clamp(1 - (p - 0.01) / 0.97); }
   creamLeft(p = this.sipped) { return this.cream ? 1 - smooth(this.creamFrom, this.creamTo, p) : 0; }
 
@@ -264,6 +270,11 @@ class Boba {
       s = s + (share - s) * stirred + 0.1 * stirred * Math.sin(3 * a + 14 * f + k);
       c = mix(c, tone(l.liquid, t, this.magic), clamp(s));
       below += l.amount;
+    }
+    // melted syrup: streaks at first, then all through the tea
+    if (this.melted > 0) {
+      const m = this.melted, streak = Math.sin(2 * a + 9 * f + 1) * 0.6 + Math.sin(3 * a - 15 * f + 5 * m) * 0.4;
+      c = mix(c, this.sweet.color, clamp(this.sweet.share * m * (1 + streak * (1 - 0.75 * m))));
     }
     return c;
   }
@@ -342,24 +353,52 @@ class Boba {
   }
 
   /// The syrup on the wall, the far side or the near side of the cup: thick round lines, painted on a layer of their own.
+  /// With the first sips it runs down into the tea, gets soft and melts away, so nothing of it is left on the glass.
   syrup(g, front) {
-    if (!this.syrups.length) return;
+    const p = this.sipped, there = 1 - smooth(0.12, 0.52, p);
+    if (!this.syrups.length || there <= 0) return;
+    const low = this.shape.wall + 0.03, full = this.topY(this.full), now = this.topY(this.level()), m = this.melted;
+    const flow = (q, top) => {
+      if (!p || q[1] <= low) return q;
+      const from = full + (Math.max(full, top) + 0.02 - full) * smooth(0, 0.16, p);
+      return [q[0] + 0.12 * m * Math.sin(8 * q[1] + 20 * p), low + (q[1] - low) * (now - low) / (from - low), q[2] * (1 + 0.7 * m)];
+    };
     const layer = this.paint ??= document.createElement("canvas"), i = layer.getContext("2d");
     if (layer.width !== g.canvas.width || layer.height !== g.canvas.height) { layer.width = g.canvas.width; layer.height = g.canvas.height; } else i.clearRect(0, 0, layer.width, layer.height);
     for (const s of this.syrups) {
       s.fine ??= soften(s.points);
+      s.top ??= Math.max(...s.fine.map(q => q[1]));
       let run = [];
-      for (const q of s.fine) {
+      for (const w of s.fine) {
+        const q = flow(w, s.top);
         if ((Math.sin(q[0]) >= 0) === front) run.push(q);
         else { this.ribbon(i, run, s.color); run = []; }
       }
       this.ribbon(i, run, s.color);
     }
-    g.save();
-    // it stays on the glass, but gets thinner. On the bear it lies under the shine of the glass.
-    g.globalAlpha = (1 - 0.75 * smooth(0.55, 1, this.sipped)) * (front ? 1 : 0.85) * (this.skin ? 0.78 : 1);
-    g.drawImage(layer, 0, 0);
-    g.restore();
+    // on the bear it lies under the shine of the glass
+    const strong = there * (front ? 1 : 0.85) * (this.skin ? 0.78 : 1), soft = 4 * smooth(0.02, 0.42, p), step = Math.floor(soft), part = soft - step;
+    const put = (k, alpha) => {
+      if (alpha <= 0.004) return;
+      g.save();
+      if (k) this.inside(g);
+      g.globalAlpha = alpha; g.imageSmoothingQuality = "high";
+      g.drawImage(this.blurred(layer, k), 0, 0, layer.width, layer.height);
+      g.restore();
+    };
+    put(step, strong * (1 - part)); put(step + 1, strong * part);
+  }
+
+  /// A picture made soft: half as large again and again. (Safari on older iPhones has no blur for a canvas.)
+  blurred(layer, times) {
+    let from = layer;
+    for (let k = 1; k <= times; k++) {
+      const to = (this.small ??= [])[k] ??= document.createElement("canvas"), w = Math.ceil(layer.width / 2 ** k), h = Math.ceil(layer.height / 2 ** k), q = to.getContext("2d");
+      if (to.width !== w || to.height !== h) { to.width = w; to.height = h; } else q.clearRect(0, 0, w, h);
+      q.drawImage(from, 0, 0, w, h);
+      from = to;
+    }
+    return from;
   }
 
   ribbon(g, run, color) {
@@ -545,7 +584,7 @@ class Boba {
     for (const [i, c] of [...this.ice.entries()].sort((a, b) => a[1].z - b[1].z)) {
       const k = (1 - 0.3 * p) * (1 - smooth(c.away - 0.1, c.away, p));
       if (k <= 0.02) continue;
-      const low = Math.min(c.y, (pile + 0.1 + i % 3 * 0.07) * cos), y = Math.max(c.y + sink, low);
+      const low = Math.min(c.y, (pile + 0.1 + i % 3 * 0.07) * cos), y = Math.max(c.y + sink, Math.min(low, surface - 0.05));   // never above the tea
       const x = c.x * Math.min(1, wide(y / cos) / Math.max(0.05, wide(c.y / cos))) * (1 - 0.1 * p);
       this.put(g, c.pic, x, y, k, c.number % (c.pic.n || 1));
     }
