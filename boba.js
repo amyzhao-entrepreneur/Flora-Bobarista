@@ -142,6 +142,7 @@ class Boba {
     this.rim = need(P["rim:" + shape.id]);
     this.skin = need(P["skin:" + shape.id]);
     this.face = need(P["face:" + shape.id]);
+    this.front = need(P["front:" + shape.id]);      // the near petals of the flower glass
 
     this.pours = d.pours.map(p => ({ ...p, liquid: book.liquids[p.key] })).filter(p => p.liquid && p.amount > 0);
     this.full = clamp(this.pours.reduce((s, p) => s + p.amount, 0));
@@ -160,6 +161,7 @@ class Boba {
     if (this.cream && !this.cream.pic) this.cream = null;
     this.straw = d.straw && need(byKey[d.straw.key]) ? { ...d.straw, pic: byKey[d.straw.key] } : null;
     this.lid = d.lid && need(byKey[d.lid.key]) ? { ...d.lid, pic: byKey[d.lid.key], back: need(P["back:" + byKey[d.lid.key].id]) } : null;
+    if (shape.id === "milk-carton" && this.lid && book.roofs) this.fold(need, P);
     const film = this.lid && /^lid:.*flat/.test(this.lid.pic.id);
     this.top = d.top.map(t => {
       if (t.t === "deco" || t.t === "drizzle") {
@@ -184,15 +186,36 @@ class Boba {
     this.crumbs = [];
   }
 
+  /// The milk carton has a roof instead of a lid: glass in the color of the straw, its folds and a fin. The back of it stands up while the carton is open.
+  fold(need, P) {
+    const { id, high } = this.lid.pic, color = id.split(":").pop(), up = this.lid.high - high;
+    this.flap = need(P["flap:milk-carton:" + color]);
+    if (id.startsWith("flap:")) { this.lid = null; return; }
+    const i = book.roofs.reduce((best, tall, i) => Math.abs(tall - book.roofs[0] - up) < Math.abs(book.roofs[best] - book.roofs[0] - up) ? i : best, 0);
+    Object.assign(this.lid, { up, tint: hex(color).map(v => 1 - (1 - v) * 0.2925), back: need(P["back:roof:" + i]), roof: need(P["roof:" + i]), folds: need(P["folds:" + i]) });
+  }
+
+  /// White glass in a color.
+  tinted(pic, tint) {
+    if (!pic?.img) return pic;
+    const sheet = document.createElement("canvas"), q = sheet.getContext("2d");
+    sheet.width = pic.w; sheet.height = pic.h;
+    q.drawImage(pic.img, 0, 0);
+    q.globalCompositeOperation = "multiply"; q.fillStyle = `rgb(${tint.map(v => Math.round(v * 255)).join()})`; q.fillRect(0, 0, pic.w, pic.h);
+    q.globalCompositeOperation = "destination-in"; q.drawImage(pic.img, 0, 0);
+    return { ...pic, img: sheet };
+  }
+
   /// How tall the whole thing is, straw and all, so the page can make room for it.
   get height() {
     let y = this.shape.h * this.cos + 0.1;
     if (this.straw) y = Math.max(y, this.straw.tip[1]);
     if (this.lid) y = Math.max(y, this.lid.high);
+    for (const pic of [this.cupPicture, this.flap]) if (pic) y = Math.max(y, pic.y / book.ppu);
     for (const t of this.top) if (t.pic) y = Math.max(y, t.y + (t.pic.y / book.ppu));
     return y + 0.05;
   }
-  get width() { return Math.max(this.cupPicture.w / book.ppu, 1.3); }
+  get width() { return Math.max(this.cupPicture.w / book.ppu, (this.front?.w || 0) / book.ppu, 1.3); }
 
   // MARK: what happens when. `sipped` runs from 0 (full) to 1 (empty).
 
@@ -377,7 +400,7 @@ class Boba {
       this.ribbon(i, run, s.color);
     }
     // on the bear it lies under the shine of the glass
-    const strong = there * (front ? 1 : 0.85) * (this.skin ? 0.78 : 1), soft = 4 * smooth(0.02, 0.42, p), step = Math.floor(soft), part = soft - step;
+    const strong = there * (front ? 1 : 0.85) * (this.face ? 0.78 : 1), soft = 4 * smooth(0.02, 0.42, p), step = Math.floor(soft), part = soft - step;
     const put = (k, alpha) => {
       if (alpha <= 0.004) return;
       g.save();
@@ -405,10 +428,10 @@ class Boba {
     if (!run.length) return;
     let p = run.map(q => {
       const r = this.radius(this.row(q[1]), q[0] / (2 * Math.PI) * this.shape.turns) * 0.998;
-      return [this.X(r * Math.cos(q[0])), this.Y(q[1] * this.cos - r * Math.sin(q[0]) * this.sin), 2 * SYRUP * q[2] * this.s * (0.5 + 0.5 * Math.abs(Math.sin(q[0]))) * (this.skin ? 0.8 : 1)];
+      return [this.X(r * Math.cos(q[0])), this.Y(q[1] * this.cos - r * Math.sin(q[0]) * this.sin), 2 * SYRUP * q[2] * this.s * (0.5 + 0.5 * Math.abs(Math.sin(q[0]))) * (this.face ? 0.8 : 1)];
     });
     // syrup is thick: it does not follow every fold of the glass
-    for (let k = this.skin ? 14 : 2; k > 0; k--) p = p.map((q, i) => i && i < p.length - 1 ? q.map((v, j) => (p[i - 1][j] + 2 * v + p[i + 1][j]) / 4) : q);
+    for (let k = this.face ? 14 : 2; k > 0; k--) p = p.map((q, i) => i && i < p.length - 1 ? q.map((v, j) => (p[i - 1][j] + 2 * v + p[i + 1][j]) / 4) : q);
     // which way each spot of the line faces
     const side = p.map((q, i) => {
       const a = p[Math.max(0, i - 1)], b = p[Math.min(p.length - 1, i + 1)], x = b[0] - a[0], y = b[1] - a[1], l = Math.hypot(x, y) || 1;
@@ -529,6 +552,14 @@ class Boba {
     g.fillStyle = soft; g.fillRect(-r * 1.3, -r * 1.3, r * 2.6, r * 2.6);
     g.restore();
 
+    // the lid comes off with the first sip
+    const lift = !this.lid || !this.lid.pic.img ? 1 : p === 0 ? 0 : this.lifted === undefined ? 1 : clamp((now - this.lifted) / 520);
+    if (this.flap?.img && lift > 0.3) {      // the back of the roof unfolds
+      const k = smooth(0.3, 1, lift), foot = this.Y(shape.h * cos + shape.rim * this.sin);
+      g.save(); g.translate(0, foot); g.scale(1, k); g.translate(0, -foot);
+      this.put(g, this.flap, 0, 0);
+      g.restore();
+    }
     this.put(g, this.cupPicture, 0, 0);
     this.syrup(g, false);
     const tank = this.tank ??= document.createElement("canvas"), i = tank.getContext("2d"), wet = f > 0.01;
@@ -594,8 +625,7 @@ class Boba {
     // cream melts down onto the tea, and what lies on it comes along
     const settle = y => (this.cream && y > base ? base + (y - base) * left : y) + sink;
     const enter = this.straw ? Math.max(this.straw.foot[1] + 0.01, settle(this.straw.dips)) : 0;
-    // the lid comes off with the first sip
-    const lift = !this.lid || !this.lid.pic.img ? 1 : p === 0 ? 0 : this.lifted === undefined ? 1 : clamp((now - this.lifted) / 520);
+    if (lift < 1 && this.lid.roof && !this.lid.dyed) Object.assign(this.lid, { dyed: true, back: this.tinted(this.lid.back, this.lid.tint), roof: this.tinted(this.lid.roof, this.lid.tint) });
     if (lift < 1 && this.lid.back) this.cover(g, this.lid.back, lift);
     // what is on the glass is in front of all that is in the cup, also of flat cream
     const glass = () => { this.syrup(g, true); if (this.face) this.put(g, this.face, 0, 0); };
@@ -650,7 +680,8 @@ class Boba {
 
     if (lift < 1) {
       if (lift > 0) this.busy = true;
-      this.cover(g, this.lid.pic, lift);
+      if (this.lid.roof) { this.cover(g, this.lid.roof, lift); this.cover(g, this.lid.folds, lift); }
+      this.cover(g, this.lid.pic, lift, this.lid.up);
       if (film) hang();
       for (const t of this.top) {
         if (t.t === "straw" && this.straw) this.tube(g, (Math.max(this.lid.high, shape.h) - 0.005) * cos + lift * lift * 0.55);
@@ -658,6 +689,7 @@ class Boba {
       }
     }
     if (this.straw) this.riding(g, now, enter);
+    if (this.front) this.put(g, this.front, 0, 0);
     this.moves = this.moves.filter(m => now - m.start < 800);
 
     for (const c of this.crumbs) {
@@ -682,12 +714,12 @@ class Boba {
   }
 
   /// A lid, or one half of a dome, on its way up.
-  cover(g, pic, t) {
-    if (!pic.img) return;
+  cover(g, pic, t, up) {
+    if (!pic?.img) return;
     const h = this.shape.h, z = this.s / book.ppu;
     g.save();
     g.globalAlpha = 1 - smooth(0.35, 1, t);
-    g.translate(this.X(0), this.Y(h * this.cos + t * t * 0.55)); g.scale(1, pic.high - h > 0.1 ? (this.lid.high - h) / (pic.high - h) : 1);
+    g.translate(this.X(0), this.Y(h * this.cos + t * t * 0.55)); if (up !== undefined) g.translate(0, -up * this.cos * this.s); else g.scale(1, pic.high - h > 0.1 ? (this.lid.high - h) / (pic.high - h) : 1);
     g.drawImage(pic.img, -pic.x * z, -(pic.y - h * this.cos * book.ppu) * z, pic.w * z, pic.h * z);
     g.restore();
   }
