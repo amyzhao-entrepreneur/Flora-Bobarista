@@ -143,6 +143,7 @@ class Boba {
     this.skin = need(P["skin:" + shape.id]);
     this.face = need(P["face:" + shape.id]);
     this.front = need(P["front:" + shape.id]);      // the near petals of the flower glass
+    this.mist = this.front ? 0.04 : this.skin && !this.face ? 0.012 : 0;   // molded glass lightens what is behind it, dark colors most
 
     this.pours = d.pours.map(p => ({ ...p, liquid: book.liquids[p.key] })).filter(p => p.liquid && p.amount > 0);
     this.full = clamp(this.pours.reduce((s, p) => s + p.amount, 0));
@@ -192,7 +193,7 @@ class Boba {
     this.flap = need(P["flap:milk-carton:" + color]);
     if (id.startsWith("flap:")) { this.lid = null; return; }
     const i = book.roofs.reduce((best, tall, i) => Math.abs(tall - book.roofs[0] - up) < Math.abs(book.roofs[best] - book.roofs[0] - up) ? i : best, 0);
-    Object.assign(this.lid, { up, tint: hex(color).map(v => 1 - (1 - v) * 0.2925), back: need(P["back:roof:" + i]), roof: need(P["roof:" + i]), folds: need(P["folds:" + i]) });
+    Object.assign(this.lid, { up, tint: hex(color).map(v => 1 - (1 - (1 - (1 - v) * 0.2925) ** 0.45) * 0.5), back: need(P["back:roof:" + i]), roof: need(P["roof:" + i]), folds: need(P["folds:" + i]) });
   }
 
   /// White glass in a color.
@@ -278,6 +279,20 @@ class Boba {
     const i = (turn % turns + turns) % turns, i0 = Math.floor(i), i1 = (i0 + 1) % turns, u = j - a, v = i - i0;
     return ((r[a][i0] * (1 - v) + r[a][i1] * v) * (1 - u) + (r[b][i0] * (1 - v) + r[b][i1] * v) * u) / 1000;
   }
+  /// The outermost spots of the wall, right and left, as [how far, which direction]. On a round cup they are straight to the sides.
+  sides(row) {
+    return this.ends(row).map(i => { const a = i / this.shape.turns * 2 * Math.PI, d = this.radius(row, i); return [d * Math.cos(a), d * Math.sin(a)]; });
+  }
+  ends(row) {
+    const k = clamp(Math.round(row * 4), 0, (this.shape.rows - 1) * 4), all = this.shape.sides ??= [];
+    if (!all[k]) {
+      const { turns } = this.shape, x = i => this.radius(k / 4, i) * Math.cos(i / turns * 2 * Math.PI);
+      let right = 0, left = turns / 2;
+      for (let i = 0; i < turns; i++) { if (x(i) > x(right) + 0.002) right = i; if (x(i) < x(left) - 0.002) left = i; }
+      all[k] = [right, left];
+    }
+    return all[k];
+  }
   row(y) { return (y - this.shape.from) / (this.shape.h - this.shape.from) * (this.shape.rows - 1); }
   topY(f) { return this.shape.wall + f * (this.shape.h - this.shape.wall); }
 
@@ -294,6 +309,7 @@ class Boba {
       c = mix(c, tone(l.liquid, t, this.magic), clamp(s));
       below += l.amount;
     }
+    if (this.mist) c = mix(c, [1, 1, 1], this.mist);
     // melted syrup: streaks at first, then all through the tea
     if (this.melted > 0) {
       const m = this.melted, streak = Math.sin(2 * a + 9 * f + 1) * 0.6 + Math.sin(3 * a - 15 * f + 5 * m) * 0.4;
@@ -313,7 +329,7 @@ class Boba {
     };
     const paint = (y, shade) => {
       const row = this.row(y), level = (y - this.shape.wall) / (this.shape.h - this.shape.wall) + drunk;
-      const right = this.X(this.radius(row, 0)), left = this.X(-this.radius(row, half)), fill = g.createLinearGradient(left, 0, right, 0);
+      const [right, left] = this.sides(row).map(q => this.X(q[0])), fill = g.createLinearGradient(left, 0, right, 0);
       const j = clamp(Math.round(row), 0, this.shape.rows - 1);
       let was = -1;
       for (let i = half; i >= 0; i -= 2) {
@@ -329,9 +345,9 @@ class Boba {
     g.save();
     g.beginPath();
     for (let k = 0; k <= n * 2; k++) {
-      const y = y0 + (y1 - y0) * k / n / 2, row = this.row(y), v = this.Y(y * this.cos);
-      k ? g.lineTo(this.X(this.radius(row, 0)), v) : g.moveTo(this.X(this.radius(row, 0)), v);
-      left.push([this.X(-this.radius(row, half)), v]);
+      const y = y0 + (y1 - y0) * k / n / 2, [a, b] = this.sides(this.row(y)).map(([x, z]) => [this.X(x), this.Y(y * this.cos - z * this.sin)]);
+      k ? g.lineTo(...a) : g.moveTo(...a);
+      left.push(b);
     }
     for (const [x, v] of left.reverse()) g.lineTo(x, v);
     g.closePath();
@@ -345,7 +361,9 @@ class Boba {
     }
     g.clip();
     // and in it the colors, strip by strip from the bottom up
-    const wide = p => p.map(([x, y], i) => [i === 0 ? x + 4 : i === half ? x - 4 : x, y]);
+    // (where the wall turns back, behind an outermost edge of the carton, it goes on straight to the side)
+    const [er, el] = this.ends(this.row((y0 + y1) / 2)), first = er < half ? er : 0, last = el <= half && el > first ? el : half, out = this.s * 0.1;
+    const wide = p => p.map((q, i) => i <= first ? [p[first][0] + (first ? out * (1 - i / first) : out), p[first][1]] : i >= last ? [p[last][0] - (last < half ? out * (i - last) / (half - last) : out), p[last][1]] : q);
     let low = wide(under);
     for (let k = 1; k <= n; k++) {
       const y = y0 + (y1 - y0) * k / n, high = wide(k === n ? over : arc(y));
@@ -389,7 +407,7 @@ class Boba {
     const layer = this.paint ??= document.createElement("canvas"), i = layer.getContext("2d");
     if (layer.width !== g.canvas.width || layer.height !== g.canvas.height) { layer.width = g.canvas.width; layer.height = g.canvas.height; } else i.clearRect(0, 0, layer.width, layer.height);
     for (const s of this.syrups) {
-      s.fine ??= soften(s.points);
+      s.fine ??= fine(soften(s.points));
       s.top ??= Math.max(...s.fine.map(q => q[1]));
       let run = [];
       for (const w of s.fine) {
@@ -399,7 +417,8 @@ class Boba {
       }
       this.ribbon(i, run, s.color);
     }
-    // on the bear it lies under the shine of the glass
+    // it lies under the shine and the folds of the glass
+    if (front && this.mist && this.skin.img) { i.globalCompositeOperation = "source-atop"; this.put(i, this.skin, 0, 0); i.globalCompositeOperation = "source-over"; }
     const strong = there * (front ? 1 : 0.85) * (this.face ? 0.78 : 1), soft = 4 * smooth(0.02, 0.42, p), step = Math.floor(soft), part = soft - step;
     const put = (k, alpha) => {
       if (alpha <= 0.004) return;
@@ -454,12 +473,12 @@ class Boba {
   }
 
   /// The straw between two heights (as seen on the page), measured along its middle.
-  tube(g, from) {
+  tube(g, from, bow = this.sin) {
     const { foot, tip, pic } = this.straw;
     if (!pic.img) return;
     const x0 = this.X(foot[0]), y0 = this.Y(foot[1]), x1 = this.X(tip[0]), y1 = this.Y(tip[1]);
     const long = Math.hypot(x1 - x0, y1 - y0), z = this.s / book.ppu;
-    const a = clamp((from - foot[1]) / Math.max(0.01, tip[1] - foot[1])) * long, b = long + 40, r = STRAW * this.s, round = r * this.sin;
+    const a = clamp((from - foot[1]) / Math.max(0.01, tip[1] - foot[1])) * long, b = long + 40, r = STRAW * this.s, round = r * bow;
     g.save();
     g.translate(x0, y0); g.rotate(Math.atan2(x1 - x0, y0 - y1));
     // the lower end is round, the way it goes into the tea or the cream
@@ -547,7 +566,7 @@ class Boba {
     // its shadow on the table
     g.save();
     g.translate(this.X(0.02), this.Y(-0.03)); g.scale(1, 0.24);
-    const r = this.cupPicture.w / book.ppu * 0.52 * this.s, soft = g.createRadialGradient(0, 0, r * 0.35, 0, 0, r * 1.15);
+    const r = (this.front ? this.sides(shape.rows * 0.6)[0][0] * 2.2 : this.cupPicture.w / book.ppu) * 0.52 * this.s, soft = g.createRadialGradient(0, 0, r * 0.35, 0, 0, r * 1.15);
     soft.addColorStop(0, "rgba(150,90,100,.30)"); soft.addColorStop(1, "rgba(150,90,100,0)");
     g.fillStyle = soft; g.fillRect(-r * 1.3, -r * 1.3, r * 2.6, r * 2.6);
     g.restore();
@@ -600,6 +619,7 @@ class Boba {
       this.put(i, q.piece.pic, q.at[0], q.at[1], q.k || 1, q.piece.number % (q.piece.pic.n || 1));
       i.globalAlpha = 1;
     }
+    if (this.mist) { i.globalCompositeOperation = "source-atop"; i.fillStyle = `rgba(255,246,244,${this.mist * 2})`; i.fillRect(0, 0, tank.width, tank.height); i.globalCompositeOperation = "source-over"; }
     const line = wet ? clamp(Math.round(this.Y(surface)), 0, tank.height) : tank.height;
     if (line > 0) g.drawImage(tank, 0, 0, tank.width, line, 0, 0, tank.width, line);
     if (line < tank.height) {
@@ -684,7 +704,7 @@ class Boba {
       this.cover(g, this.lid.pic, lift, this.lid.up);
       if (film) hang();
       for (const t of this.top) {
-        if (t.t === "straw" && this.straw) this.tube(g, (Math.max(this.lid.high, shape.h) - 0.005) * cos + lift * lift * 0.55);
+        if (t.t === "straw" && this.straw) this.tube(g, (this.lid.roof ? shape.h + 0.89 * (this.lid.high - shape.h - 0.134) : Math.max(this.lid.high, shape.h) - 0.005) * cos + lift * lift * 0.55, this.lid.roof ? 0.6 : undefined);
         else if (t.guest) this.morsel(g, t, t.x * narrow, settle(t.y), now);
       }
     }
@@ -704,12 +724,12 @@ class Boba {
 
   /// From here on nothing is drawn outside the glass, except above the rim.
   inside(g) {
-    const { rows, turns, from, h } = this.shape, spot = j => this.Y((from + (h - from) * j / (rows - 1)) * this.cos);
+    const { rows, from, h } = this.shape, spot = j => this.Y((from + (h - from) * j / (rows - 1)) * this.cos);
     g.beginPath(); g.rect(0, 0, g.canvas.width, this.Y(h * this.cos));
-    g.moveTo(this.X(this.radius(rows - 1, 0)), spot(rows - 1));
-    for (let j = rows - 1; j >= 0; j--) g.lineTo(this.X(this.radius(j, 0)), spot(j));
+    g.moveTo(this.X(this.sides(rows - 1)[0][0]), spot(rows - 1));
+    for (let j = rows - 1; j >= 0; j--) g.lineTo(this.X(this.sides(j)[0][0]), spot(j));
     g.lineTo(this.X(0), this.Y(from * this.cos - 0.3));
-    for (let j = 0; j < rows; j++) g.lineTo(this.X(-this.radius(j, turns / 2)), spot(j));
+    for (let j = 0; j < rows; j++) g.lineTo(this.X(this.sides(j)[1][0]), spot(j));
     g.closePath(); g.clip();
   }
 
@@ -754,6 +774,8 @@ class Boba {
 }
 
 /// A round line through a few points.
+/// More spots along a line, so it follows a curved wall.
+const fine = p => p.flatMap((q, i) => { const n = i ? Math.min(12, Math.ceil(Math.max(Math.abs(q[1] - p[i - 1][1]), Math.abs(q[0] - p[i - 1][0]) * 0.5) / 0.03)) : 1; return Array.from({ length: n }, (_, k) => i ? mix(p[i - 1], q, (k + 1) / n) : q); });
 function soften(p) {
   if (p.length < 3) return p;
   const out = [], q = p.map(v => [...v]);
