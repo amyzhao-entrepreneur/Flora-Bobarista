@@ -1,0 +1,699 @@
+// Draws the exact boba that somebody made in Flora Bobarista, and lets it be sipped until the cup is empty.
+// The whole drink is inside the link, after the "#". Nothing is sent anywhere.
+// boba/data.js comes first: it holds every picture and color there is.
+(() => {
+"use strict";
+
+const FORMAT = 1, LONGEST = 3000;
+const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
+
+// MARK: reading a link. Anybody can write one, so nothing in it is trusted.
+
+class Bits {
+  constructor(bytes) { this.b = bytes; this.i = 0; }
+  get(n) {
+    let v = 0;
+    for (; n > 0; n--, this.i++) {
+      const at = this.i >> 3;
+      if (at >= this.b.length) throw new Error("too short");
+      v = v * 2 + (this.b[at] >> (7 - (this.i & 7)) & 1);
+    }
+    return v;
+  }
+  x() { return (this.get(8) - 128) / 100; }
+  y() { return (this.get(9) - 40) / 100; }
+}
+
+function readLink(text) {
+  if (!text || text.length > LONGEST || !/^[A-Za-z0-9_-]+$/.test(text)) throw new Error("not a boba");
+  const raw = atob(text.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - text.length % 4) % 4));
+  const all = Uint8Array.from(raw, c => c.charCodeAt(0)), bytes = all.subarray(0, all.length - 1);
+  let sum = 2166136261;
+  for (const c of bytes) sum = Math.imul(sum ^ c, 16777619) >>> 0;
+  if (((sum ^ sum >>> 16) & 255) !== all[all.length - 1]) throw new Error("damaged");
+
+  const r = new Bits(bytes), list = (n, make) => Array.from({ length: n }, make);
+  if (r.get(4) !== FORMAT) throw new Error("newer");
+  const d = { serial: r.get(32), cup: r.get(16) };
+  const name = () => new TextDecoder().decode(Uint8Array.from(list(r.get(8), () => r.get(8))))
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, "").trim();
+  d.to = name();
+  d.from = name();
+  d.pours = list(r.get(4), () => ({ key: r.get(16), amount: r.get(8) / 255, blend: r.get(3) / 7 }));
+  d.squeezed = r.get(1) === 1;
+  const inCup = bits => {
+    const kinds = list(r.get(bits), () => r.get(16)), out = [];
+    if (!kinds.length) return out;
+    let number = 0;
+    for (let runs = r.get(8); runs > 0; runs--) {
+      const kind = kinds[r.get(bits)];
+      for (let n = r.get(8); n > 0; n--, number++) {
+        if (!r.get(1)) continue;
+        out.push({ kind, number, x: r.x(), y: r.y(), z: (r.get(5) - 16) / 20 });
+      }
+    }
+    return out;
+  };
+  d.pieces = inCup(5);
+  d.ice = inCup(4);
+  d.syrups = list(r.get(6), () => ({ kind: r.get(16), points: list(r.get(7), () => [r.get(8) / 255 * 2 * Math.PI, r.get(7) / 80, r.get(3) / 4 + 0.5]) }));
+  if (r.get(1)) d.cream = { key: r.get(16), view: r.get(3), low: r.y(), high: r.y(), wide: r.x() };
+  if (r.get(1)) d.straw = { key: r.get(16), foot: [r.x(), r.y()], tip: [r.x(), r.y()], dips: r.y() };
+  if (r.get(1)) d.lid = { key: r.get(16), high: r.y() };
+  const kinds = list(r.get(6), () => r.get(16));
+  d.top = list(r.get(8), () => {
+    switch (r.get(2)) {
+      case 0: return { t: "deco", kind: kinds[r.get(6)], view: r.get(9), x: r.x(), y: r.y() };
+      case 1: return { t: "drizzle", kind: r.get(16), points: list(r.get(7), () => [r.x(), r.y()]) };
+      case 2: return { t: "special", key: r.get(16), x: r.x(), y: r.y(), scale: r.get(7) / 100, roll: (r.get(8) - 128) / 40, dips: r.y() };
+      default:
+        switch (r.get(2)) {
+          case 0: return { t: "cream" };
+          case 1: return { t: "straw" };
+          case 2: return { t: "wedge", key: r.get(16), view: r.get(4), x: r.x(), y: r.y() };
+          default: throw new Error("unknown thing");
+        }
+    }
+  });
+  return d;
+}
+
+// MARK: colors, mixed the way the game does it
+
+const hex = s => [1, 3, 5].map(i => parseInt(s.slice(i, i + 2), 16) / 255);
+const curve = Float32Array.from({ length: 1025 }, (_, i) => { const v = i / 1024; return v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055; });
+const css = (c, light = 1, warm = [1, 1, 1]) => `rgb(${c.map((v, i) => Math.round(Math.min(1, curve[Math.round(clamp(v) * 1024)] * light * warm[i]) * 255)).join()})`;
+/// Syrup and drizzle the way the light falls on them, a little deeper than their plain color.
+const syrupy = (s, k, more = 0.016) => css(hex(s).map((v, i) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4) * k * [1, 0.92, 0.88][i] + more));
+
+function tone(l, t, magic) {
+  let { deep, base, light } = l;
+  if (magic > 0) {
+    const p = l.purple ? magic : magic * 0.62;
+    deep = mix(deep, l.purple ? [0.52, 0.03, 0.62] : [0.95, 0.42, 0.40], p);
+    base = mix(base, l.purple ? [0.83, 0.13, 0.76] : [0.98, 0.45, 0.55], p);
+    light = mix(light, l.purple ? [0.98, 0.42, 0.84] : [1, 0.55, 0.70], p);
+  }
+  return t < 0.45 ? mix(deep, base, smooth(0, 0.45, t)) : mix(base, light, smooth(0.45, 1, t));
+}
+
+// MARK: the pictures
+
+const book = window.BOBA_BOOK, byKey = {};
+for (const [id, p] of Object.entries(book.pictures)) byKey[+p.f] = Object.assign(p, { id });
+for (const l of Object.values(book.liquids)) for (const k of ["deep", "base", "light"]) l[k] = hex(l[k]);
+
+const picture = src => new Promise((ok, no) => {
+  const i = new Image();
+  i.onload = () => (i.decode ? i.decode().catch(() => {}) : Promise.resolve()).then(() => ok(i));
+  i.onerror = no;
+  i.src = src;
+});
+
+// MARK: the boba
+
+const STRAW = 0.092, SYRUP = 0.022;
+
+class Boba {
+  /// Seconds of sipping in one cup.
+  static HOLD = 13;
+
+  static async load(text, home = "boba/") {
+    const b = new Boba(readLink(text));
+    // each picture once; a missing one leaves that piece out, only the cup has to be there
+    await Promise.all([...b.needs].map(async p => {
+      if (!p.img) try { p.img = await picture(home + p.f + ".webp"); } catch { if (p === b.cupPicture) throw new Error("offline"); }
+    }));
+    return b;
+  }
+
+  constructor(d) {
+    this.d = d;
+    const shape = book.cups[d.cup];
+    if (!shape) throw new Error("newer");
+    this.shape = shape;
+    this.sin = Math.sin(book.pitch); this.cos = Math.cos(book.pitch);
+    this.needs = new Set();
+    const need = p => { if (p) this.needs.add(p); return p; }, P = book.pictures;
+    this.cupPicture = need(P["cup:" + shape.id]);
+    this.rim = need(P["rim:" + shape.id]);
+    this.skin = need(P["skin:" + shape.id]);
+    this.face = need(P["face:" + shape.id]);
+
+    this.pours = d.pours.map(p => ({ ...p, liquid: book.liquids[p.key] })).filter(p => p.liquid && p.amount > 0);
+    this.full = clamp(this.pours.reduce((s, p) => s + p.amount, 0));
+    this.milky = this.pours.some(p => p.liquid.opaque);
+    this.veil = this.pours.reduce((s, p) => s + p.amount * (p.liquid.opaque ? 0.22 : 0.08), 0) / Math.max(0.0001, this.full);
+    this.magic = d.squeezed && this.pours.some(p => p.liquid.purple) ? 1 : 0;
+
+    this.pieces = d.pieces.map(p => { const k = book.toppings[p.kind]; return k && { ...p, r: k.r, pic: need(P["topping:" + k.id]) }; }).filter(p => p && p.pic);
+    this.ice = d.ice.map(p => { const k = book.ices[p.kind]; return k && { ...p, pic: need(P["ice:" + k.id]) }; }).filter(p => p && p.pic);
+    this.syrups = d.syrups.map(s => ({ color: book.syrups[s.kind], points: s.points })).filter(s => s.color && s.points.length);
+    const cream = d.cream && book.creams[d.cream.key];
+    this.cream = cream && { ...d.cream, style: cream.style, pic: need(P[`cream:${cream.id}:${shape.id}:${d.cream.view}`]) };
+    if (this.cream && !this.cream.pic) this.cream = null;
+    this.straw = d.straw && need(byKey[d.straw.key]) ? { ...d.straw, pic: byKey[d.straw.key] } : null;
+    this.lid = d.lid && need(byKey[d.lid.key]) ? { ...d.lid, pic: byKey[d.lid.key], back: need(P["back:" + byKey[d.lid.key].id]) } : null;
+    const film = this.lid && /^lid:.*flat/.test(this.lid.pic.id);
+    this.top = d.top.map(t => {
+      if (t.t === "deco" || t.t === "drizzle") {
+        const k = book.decorations[t.kind];
+        if (!k) return null;
+        if (t.t === "drizzle") return t.points.length ? { ...t, color: k.color } : null;
+        const pic = need(P["deco:" + k.id]);
+        return pic && t.view < (pic.n || 1) ? { ...t, pic, big: !!pic.b } : null;
+      }
+      if (t.t === "special" || t.t === "wedge") {
+        const pic = need(byKey[t.key]);
+        // on a sealed cup it stands on the film, only the sugar crust is part of the drink
+        return pic ? { ...t, pic, big: !!pic.b, guest: film && t.t === "special" && !(t.dips > -0.3) && !/brulee/.test(pic.id) } : null;
+      }
+      return t;
+    }).filter(Boolean);
+    if (this.straw && !this.top.some(t => t.t === "straw")) this.top.push({ t: "straw" });
+
+    this.plan();
+    this.sipped = 0;
+    this.moves = [];
+    this.crumbs = [];
+  }
+
+  /// How tall the whole thing is, straw and all, so the page can make room for it.
+  get height() {
+    let y = this.shape.h * this.cos + 0.1;
+    if (this.straw) y = Math.max(y, this.straw.tip[1]);
+    if (this.lid) y = Math.max(y, this.lid.high);
+    for (const t of this.top) if (t.pic) y = Math.max(y, t.y + (t.pic.y / book.ppu));
+    return y + 0.05;
+  }
+  get width() { return Math.max(this.cupPicture.w / book.ppu, 1.3); }
+
+  // MARK: what happens when. `sipped` runs from 0 (full) to 1 (empty).
+
+  plan() {
+    // what lies highest is eaten first, so nothing is ever left hanging in the air
+    const eat = this.top.filter(t => t.pic).reverse();
+    eat.forEach((t, i) => { t.at = 0.05 + 0.5 * (i + 0.5) / eat.length; });
+    this.eaten = eat.length ? 0.6 : 0.1;
+    this.creamFrom = this.cream ? Math.min(0.3, this.eaten * 0.45) : 0;
+    this.creamTo = this.cream ? Math.max(0.66, this.eaten) : 0;
+    this.pieces.forEach((p, i) => { p.slot = i; p.gone = false; p.at = [p.x, p.y, p.z]; });
+    this.slots = this.pieces.map(p => [p.x, p.y, p.z]);
+    this.ice.forEach((c, i) => { c.away = 0.5 + 0.45 * (i + 0.5) / this.ice.length; });
+  }
+  level(p = this.sipped) { return this.full * clamp(1 - (p - 0.01) / 0.97); }
+  creamLeft(p = this.sipped) { return this.cream ? 1 - smooth(this.creamFrom, this.creamTo, p) : 0; }
+
+  /// Goes on sipping. With `still` everything jumps to its place (a boba that was opened again).
+  sip(to, now = 0, still = false) {
+    const from = this.sipped;
+    this.sipped = clamp(to);
+    const n = this.pieces.length, gone = Math.floor(n * clamp((this.sipped - 0.04) / 0.92) + 0.0001);
+    let left = this.pieces.filter(p => !p.gone);
+    while (n - left.length < gone && left.length) { this.suck(left, now, still); left = this.pieces.filter(p => !p.gone); }
+    if (!still) for (const t of this.top) if (t.pic && t.at > from && t.at <= this.sipped) t.bitten = now;
+    if (!still && this.lid && from === 0) this.lifted = now;
+    return this.sipped;
+  }
+
+  /// One piece goes up the straw. The one on top of the pile rolls into its place.
+  suck(left, now, still) {
+    const foot = this.straw ? this.straw.foot : [0, 0.1];
+    const near = left.reduce((a, b) => Math.hypot(a.at[0] - foot[0], a.at[1] - foot[1]) < Math.hypot(b.at[0] - foot[0], b.at[1] - foot[1]) ? a : b);
+    const last = left.reduce((a, b) => a.slot > b.slot ? a : b);
+    near.gone = true;
+    if (!still) this.moves.push({ piece: near, from: near.at, start: now });
+    if (last !== near) {
+      last.slot = near.slot;
+      if (!still) last.roll = { from: last.at, start: now + 90 };
+      last.at = this.slots[near.slot];
+    }
+  }
+
+  // MARK: drawing
+
+  /// Where a spot of the drink is on the canvas.
+  X(x) { return this.cx + x * this.s; }
+  Y(y) { return this.cy - y * this.s; }
+
+  put(g, pic, x, y, k = 1, view = 0) {
+    if (!pic.img) return;
+    const z = this.s / book.ppu, c = pic.c || 1;
+    g.drawImage(pic.img, view % c * pic.w, Math.floor(view / c) * pic.h, pic.w, pic.h, this.X(x) - pic.x * z * k, this.Y(y) - pic.y * z * k, pic.w * z * k, pic.h * z * k);
+  }
+
+  radius(row, turn) {
+    const { r, rows, turns } = this.shape, j = clamp(row, 0, rows - 1), a = Math.floor(j), b = Math.min(rows - 1, a + 1);
+    const i = (turn % turns + turns) % turns, i0 = Math.floor(i), i1 = (i0 + 1) % turns, u = j - a, v = i - i0;
+    return ((r[a][i0] * (1 - v) + r[a][i1] * v) * (1 - u) + (r[b][i0] * (1 - v) + r[b][i1] * v) * u) / 1000;
+  }
+  row(y) { return (y - this.shape.from) / (this.shape.h - this.shape.from) * (this.shape.rows - 1); }
+  topY(f) { return this.shape.wall + f * (this.shape.h - this.shape.wall); }
+
+  /// The color of the tea at a level of the cup and a direction around it, with every pour blended in.
+  color(f, a) {
+    const t = f / 0.9, first = this.pours[0];
+    let c = tone(first.liquid, t, this.magic), below = first.amount;
+    for (let k = 1; k < this.pours.length; k++) {
+      const l = this.pours[k], b = l.blend, soft = 0.012 + 0.2 * smooth(0, 0.75, b);
+      const wave = (0.005 + 0.03 * b) * Math.sin(2 * a + 1.7 * k) + (0.003 + 0.02 * b) * Math.sin(5 * a + 0.6 * k);
+      let s = smooth(below - soft, below + soft, f + wave);
+      const stirred = 0.85 * smooth(0.6, 1, b), share = l.amount / Math.max(0.0001, below + l.amount);
+      s = s + (share - s) * stirred + 0.1 * stirred * Math.sin(3 * a + 14 * f + k);
+      c = mix(c, tone(l.liquid, t, this.magic), clamp(s));
+      below += l.amount;
+    }
+    return c;
+  }
+
+  tea(g) {
+    const f = this.level();
+    if (f < 0.004 || !this.pours.length) return;
+    const { turns, light } = this.shape, half = turns / 2, drunk = this.full - f;
+    const y0 = this.shape.from, y1 = this.topY(f), n = Math.max(2, Math.ceil((y1 - y0) / 0.02));
+    const arc = y => {
+      const row = this.row(y);
+      return Array.from({ length: half + 1 }, (_, i) => { const a = i / turns * 2 * Math.PI, r = this.radius(row, i); return [this.X(r * Math.cos(a)), this.Y(y * this.cos - r * Math.sin(a) * this.sin)]; });
+    };
+    const paint = (y, shade) => {
+      const row = this.row(y), level = (y - this.shape.wall) / (this.shape.h - this.shape.wall) + drunk;
+      const right = this.X(this.radius(row, 0)), left = this.X(-this.radius(row, half)), fill = g.createLinearGradient(left, 0, right, 0);
+      const j = clamp(Math.round(row), 0, this.shape.rows - 1);
+      let was = -1;
+      for (let i = half; i >= 0; i -= 2) {
+        const a = i / turns * 2 * Math.PI, at = clamp((this.X(this.radius(row, i) * Math.cos(a)) - left) / Math.max(1, right - left));
+        if (at < was) continue;
+        was = at;
+        fill.addColorStop(at, shade(this.color(level, a), light[j][i]));
+      }
+      return fill;
+    };
+    // one smooth outline: both sides, and a ring at every level (all turning the same way, so together they are one shape)
+    const under = arc(y0), over = arc(y1), left = [];
+    g.save();
+    g.beginPath();
+    for (let k = 0; k <= n * 2; k++) {
+      const y = y0 + (y1 - y0) * k / n / 2, row = this.row(y), v = this.Y(y * this.cos);
+      k ? g.lineTo(this.X(this.radius(row, 0)), v) : g.moveTo(this.X(this.radius(row, 0)), v);
+      left.push([this.X(-this.radius(row, half)), v]);
+    }
+    for (const [x, v] of left.reverse()) g.lineTo(x, v);
+    g.closePath();
+    for (let k = 0; k <= n; k++) {
+      const y = y0 + (y1 - y0) * k / n, row = this.row(y);
+      for (let i = turns; i > 0; i--) {
+        const a = i / turns * 2 * Math.PI, r = this.radius(row, i), x = this.X(r * Math.cos(a)), v = this.Y(y * this.cos - r * Math.sin(a) * this.sin);
+        i === turns ? g.moveTo(x, v) : g.lineTo(x, v);
+      }
+      g.closePath();
+    }
+    g.clip();
+    // and in it the colors, strip by strip from the bottom up
+    const wide = p => p.map(([x, y], i) => [i === 0 ? x + 4 : i === half ? x - 4 : x, y]);
+    let low = wide(under);
+    for (let k = 1; k <= n; k++) {
+      const y = y0 + (y1 - y0) * k / n, high = wide(k === n ? over : arc(y));
+      g.fillStyle = paint(y - (y1 - y0) / n / 2, (c, l) => css(c, l / 255, this.shape.warm));
+      if (k === 1) {      // the bottom of the cup
+        g.beginPath();
+        low.forEach(([x, v], i) => i ? g.lineTo(x, v) : g.moveTo(x, v));
+        g.closePath(); g.fill();
+      }
+      g.beginPath();
+      high.forEach(([x, v], i) => i ? g.lineTo(x, v) : g.moveTo(x, v));
+      for (let i = half; i >= 0; i--) g.lineTo(low[i][0], low[i][1] + (k === 1 ? 0 : 0.8));
+      g.closePath();
+      g.fill();
+      low = high;
+    }
+    g.restore();
+    // the surface
+    const row = this.row(y1);
+    g.beginPath();
+    for (let i = 0; i < turns; i++) {
+      const a = i / turns * 2 * Math.PI, r = this.radius(row, i);
+      g.lineTo(this.X(r * Math.cos(a)), this.Y(y1 * this.cos - r * Math.sin(a) * this.sin));
+    }
+    g.closePath();
+    g.fillStyle = paint(y1, c => css(mix(c, [1, 0.95, 0.95], 0.3), 0.996));
+    g.fill();
+  }
+
+  /// The syrup on the wall, the far side or the near side of the cup: thick round lines, painted on a layer of their own.
+  syrup(g, front) {
+    if (!this.syrups.length) return;
+    const layer = this.paint ??= document.createElement("canvas"), i = layer.getContext("2d");
+    if (layer.width !== g.canvas.width || layer.height !== g.canvas.height) { layer.width = g.canvas.width; layer.height = g.canvas.height; } else i.clearRect(0, 0, layer.width, layer.height);
+    for (const s of this.syrups) {
+      s.fine ??= soften(s.points);
+      let run = [];
+      for (const q of s.fine) {
+        if ((Math.sin(q[0]) >= 0) === front) run.push(q);
+        else { this.ribbon(i, run, s.color); run = []; }
+      }
+      this.ribbon(i, run, s.color);
+    }
+    g.save();
+    // it stays on the glass, but gets thinner. On the bear it lies under the shine of the glass.
+    g.globalAlpha = (1 - 0.75 * smooth(0.55, 1, this.sipped)) * (front ? 1 : 0.85) * (this.skin ? 0.78 : 1);
+    g.drawImage(layer, 0, 0);
+    g.restore();
+  }
+
+  ribbon(g, run, color) {
+    if (!run.length) return;
+    let p = run.map(q => {
+      const r = this.radius(this.row(q[1]), q[0] / (2 * Math.PI) * this.shape.turns) * 0.998;
+      return [this.X(r * Math.cos(q[0])), this.Y(q[1] * this.cos - r * Math.sin(q[0]) * this.sin), 2 * SYRUP * q[2] * this.s * (0.5 + 0.5 * Math.abs(Math.sin(q[0]))) * (this.skin ? 0.8 : 1)];
+    });
+    // syrup is thick: it does not follow every fold of the glass
+    for (let k = this.skin ? 14 : 2; k > 0; k--) p = p.map((q, i) => i && i < p.length - 1 ? q.map((v, j) => (p[i - 1][j] + 2 * v + p[i + 1][j]) / 4) : q);
+    // which way each spot of the line faces
+    const side = p.map((q, i) => {
+      const a = p[Math.max(0, i - 1)], b = p[Math.min(p.length - 1, i + 1)], x = b[0] - a[0], y = b[1] - a[1], l = Math.hypot(x, y) || 1;
+      return [-y / l, x / l];
+    });
+    const line = (color, wide, dx, dy) => {
+      const edge = k => p.map(([x, y, w], i) => [x + (dx + side[i][0] * k * wide / 2) * w, y + (dy + side[i][1] * k * wide / 2) * w]);
+      g.fillStyle = color;
+      if (p.length > 1) {
+        g.beginPath();
+        edge(1).concat(edge(-1).reverse()).forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y));
+        g.closePath(); g.fill();
+      }
+      for (const [x, y, w] of [p[0], p[p.length - 1]]) { g.beginPath(); g.arc(x + dx * w, y + dy * w, w * wide / 2, 0, 7); g.fill(); }
+    };
+    line(syrupy(color, 0.55), 1, 0, 0);
+    line(syrupy(color, 0.74), 0.84, -0.04, -0.03);
+    line(syrupy(color, 0.94), 0.6, -0.08, -0.05);
+    line(syrupy(color, 0.94, 0.16), 0.15, -0.16, -0.1);
+  }
+
+  /// The straw between two heights (as seen on the page), measured along its middle.
+  tube(g, from) {
+    const { foot, tip, pic } = this.straw;
+    if (!pic.img) return;
+    const x0 = this.X(foot[0]), y0 = this.Y(foot[1]), x1 = this.X(tip[0]), y1 = this.Y(tip[1]);
+    const long = Math.hypot(x1 - x0, y1 - y0), z = this.s / book.ppu;
+    const a = clamp((from - foot[1]) / Math.max(0.01, tip[1] - foot[1])) * long, b = long + 40, r = STRAW * this.s, round = r * this.sin;
+    g.save();
+    g.translate(x0, y0); g.rotate(Math.atan2(x1 - x0, y0 - y1));
+    // the lower end is round, the way it goes into the tea or the cream
+    if (a > 0) {
+      g.beginPath(); g.moveTo(-r * 1.2, -b); g.lineTo(-r * 1.2, -a);
+      g.ellipse(0, -a, r * 1.02, round, 0, Math.PI, 0, true);
+      g.lineTo(r * 1.2, -a); g.lineTo(r * 1.2, -b); g.closePath(); g.clip();
+    }
+    // the open top keeps its shape, the rest is as long as it has to be
+    const head = 90, top = pic.y - pic.long * this.cos * book.ppu;
+    g.drawImage(pic.img, 0, 0, pic.w, top + head, -pic.x * z, -long - top * z, pic.w * z, (top + head) * z + 0.6);
+    g.drawImage(pic.img, 0, top + head, pic.w, pic.h - top - head, -pic.x * z, -long + head * z, pic.w * z, Math.max(1, long - head * z + (pic.h - pic.y) * z));
+    g.restore();
+  }
+
+  /// What is on its way up the straw shows through it a little.
+  riding(g, now, from) {
+    const { foot, tip } = this.straw;
+    g.save();
+    for (const m of this.moves) {
+      const t = (now - m.start - 170) / 620;
+      if (t <= 0 || t >= 0.97) continue;
+      const y = foot[1] + (tip[1] - foot[1]) * t, x = foot[0] + (tip[0] - foot[0]) * t;
+      if (y < from) continue;
+      g.globalAlpha = 0.5 * smooth(0, 0.08, t) * (1 - smooth(0.9, 0.97, t));
+      this.put(g, m.piece.pic, x, y, Math.min(1, 0.078 / m.piece.r), m.piece.number % (m.piece.pic.n || 1));
+    }
+    g.restore();
+  }
+
+  /// One thing from the top. Big ones lose three bites, little ones are gone in one.
+  morsel(g, t, x, y, now) {
+    let k = 1, bites = 0;
+    if (this.sipped >= t.at) {
+      const e = t.bitten === undefined ? Infinity : now - t.bitten;
+      if (t.big) {
+        if (e >= 780) return;
+        bites = 1 + Math.floor(e / 260);
+        if (t.crumbs !== bites) { t.crumbs = bites; this.crumble(t, x, y, now); }
+      } else {
+        if (e > 200) return;
+        k = 1 + 0.18 * Math.sin(Math.min(1, e / 90) * Math.PI) - smooth(60, 200, e);
+      }
+      this.busy = true;
+    }
+    if (k <= 0.02) return;
+    const pic = t.pic, own = t.t === "special" ? t.scale / (pic.scale || 1) : 1, v = t.view || 0;
+    if (!pic.img) return;
+    if (!bites && !t.roll) { this.put(g, pic, x, y, k * own, v); return; }
+    // drawn on a little sheet of its own, so a bite takes only from this one
+    const z = this.s / book.ppu * own, w = Math.ceil(pic.w * z) + 4, h = Math.ceil(pic.h * z) + 4, c = pic.c || 1;
+    this.sheet ??= document.createElement("canvas");
+    const sheet = this.sheet, q = sheet.getContext("2d");
+    if (sheet.width < w || sheet.height < h) { sheet.width = Math.max(sheet.width, w); sheet.height = Math.max(sheet.height, h); }
+    q.globalCompositeOperation = "source-over";
+    q.clearRect(0, 0, sheet.width, sheet.height);
+    q.drawImage(pic.img, v % c * pic.w, Math.floor(v / c) * pic.h, pic.w, pic.h, 2, 2, pic.w * z, pic.h * z);
+    if (bites && pic.b) {
+      const [bx, by, bw, bh] = pic.b[Math.min(v, pic.b.length - 1)].map(n => n * z), tall = bh > bw * 1.5, r = (tall ? bw : Math.min(bw, bh * 1.6)) * 0.34;
+      q.globalCompositeOperation = "destination-out";
+      for (let b = 1; b <= bites; b++) {
+        // from the upper right to the lower left, or down along something tall
+        const far = [0.02, 0.36, 0.72][b - 1];
+        const mx = 2 + bx + (tall ? bw * (b % 2 ? 0.75 : 0.25) : bw * (1 - far)), my = 2 + by + (tall ? bh * far : bh * (0.15 + far * 0.5));
+        if (tall) { q.beginPath(); q.rect(0, 0, w, 2 + by + bh * far); q.fill(); }
+        for (const [dx, dy, s] of [[0, 0, 1.15], [-0.75, 0.7, 0.72], [0.55, 0.95, 0.72], [0.8, -0.5, 0.9], [-0.35, -0.9, 0.85]]) { q.beginPath(); q.arc(mx + dx * r, my + dy * r, r * s * (tall ? 1.35 : 1), 0, 7); q.fill(); }
+      }
+    }
+    g.save();
+    g.translate(this.X(x), this.Y(y)); g.rotate(t.roll || 0);
+    g.drawImage(sheet, 0, 0, w, h, -pic.x * z - 2, -pic.y * z - 2, w, h);
+    g.restore();
+  }
+
+  crumble(t, x, y, now) {
+    for (let i = 0; i < 5; i++) this.crumbs.push({ x, y: y + 0.03, vx: (i - 2) * 0.16 + Math.random() * 0.1, vy: 0.5 + Math.random() * 0.5, r: 0.008 + Math.random() * 0.009, color: t.pic.m || "#E58AA2", start: now });
+  }
+
+  draw(g, now) {
+    const { cos, shape } = this, f = this.level(), p = this.sipped;
+    this.busy = false;
+    const sink = (this.topY(f) - this.topY(this.full)) * cos;
+    const wide = y => this.radius(this.row(y), 0), narrow = wide(this.topY(f)) / Math.max(0.05, wide(this.topY(this.full)));
+
+    // its shadow on the table
+    g.save();
+    g.translate(this.X(0.02), this.Y(-0.03)); g.scale(1, 0.24);
+    const r = this.cupPicture.w / book.ppu * 0.52 * this.s, soft = g.createRadialGradient(0, 0, r * 0.35, 0, 0, r * 1.15);
+    soft.addColorStop(0, "rgba(150,90,100,.30)"); soft.addColorStop(1, "rgba(150,90,100,0)");
+    g.fillStyle = soft; g.fillRect(-r * 1.3, -r * 1.3, r * 2.6, r * 2.6);
+    g.restore();
+
+    this.put(g, this.cupPicture, 0, 0);
+    this.syrup(g, false);
+    const tank = this.tank ??= document.createElement("canvas"), i = tank.getContext("2d"), wet = f > 0.01;
+    const empty = () => { if (tank.width !== g.canvas.width || tank.height !== g.canvas.height) { tank.width = g.canvas.width; tank.height = g.canvas.height; } else i.clearRect(0, 0, tank.width, tank.height); };
+    if (f > 0.06) this.tea(g);
+    else if (f > 0.004) {      // the last of it fades away
+      empty();
+      this.tea(i);
+      g.globalAlpha = smooth(0.004, 0.06, f); g.drawImage(tank, 0, 0); g.globalAlpha = 1;
+    }
+
+    // toppings and the straw, from far to near
+    const surface = this.topY(f) * cos, inside = [];
+    for (const q of this.pieces) {
+      if (q.gone) continue;
+      let at = q.at;
+      if (q.roll) {
+        const t = clamp((now - q.roll.start) / 260);
+        at = mix(q.roll.from, q.at, t * t * (3 - 2 * t));
+        if (t < 1) this.busy = true; else q.roll = null;
+      }
+      inside.push({ z: at[2], piece: q, at });
+    }
+    for (const m of this.moves) {      // on its way to the end of the straw
+      const t = (now - m.start) / 190;
+      if (t < 1) inside.push({ z: 0.6, piece: m.piece, at: mix(m.from, this.straw ? [...this.straw.foot, 0] : [m.from[0], m.from[1] + 0.3, 0], t * t), k: 1 - 0.55 * t, fade: 1 - smooth(0.6, 1, t) });
+    }
+    if (this.straw) inside.push({ z: 0.02, straw: true });
+    inside.sort((a, b) => a.z - b.z);
+    empty();
+    for (const q of inside) {
+      if (q.straw) {
+        this.tube(i, this.milky && wet ? surface : -1);
+        for (const t of this.top) if (t.dips > -0.3) this.long(i, t, now, this.milky && wet ? surface : -1);
+        continue;
+      }
+      i.globalAlpha = q.fade ?? 1;
+      this.put(i, q.piece.pic, q.at[0], q.at[1], q.k || 1, q.piece.number % (q.piece.pic.n || 1));
+      i.globalAlpha = 1;
+    }
+    const line = wet ? clamp(Math.round(this.Y(surface)), 0, tank.height) : tank.height;
+    if (line > 0) g.drawImage(tank, 0, 0, tank.width, line, 0, 0, tank.width, line);
+    if (line < tank.height) {
+      g.globalAlpha = 1 - this.veil;
+      g.drawImage(tank, 0, line, tank.width, tank.height - line, 0, line, tank.width, tank.height - line);
+      g.globalAlpha = 1;
+    }
+    if (this.skin) this.put(g, this.skin, 0, 0);
+
+    // ice floats down with the tea and melts away
+    let pile = shape.wall;
+    for (const q of this.pieces) if (!q.gone) pile = Math.max(pile, q.at[1] / cos + q.r);
+    for (const [i, c] of [...this.ice.entries()].sort((a, b) => a[1].z - b[1].z)) {
+      const k = (1 - 0.3 * p) * (1 - smooth(c.away - 0.1, c.away, p));
+      if (k <= 0.02) continue;
+      const low = Math.min(c.y, (pile + 0.1 + i % 3 * 0.07) * cos), y = Math.max(c.y + sink, low);
+      const x = c.x * Math.min(1, wide(y / cos) / Math.max(0.05, wide(c.y / cos))) * (1 - 0.1 * p);
+      this.put(g, c.pic, x, y, k, c.number % (c.pic.n || 1));
+    }
+
+    // the top
+    const left = this.creamLeft(), base = this.topY(this.full) * cos, piped = this.cream && this.cream.style === "whipped";
+    // cream melts down onto the tea, and what lies on it comes along
+    const settle = y => (this.cream && y > base ? base + (y - base) * left : y) + sink;
+    const enter = this.straw ? Math.max(this.straw.foot[1] + 0.01, settle(this.straw.dips)) : 0;
+    // the lid comes off with the first sip
+    const lift = !this.lid || !this.lid.pic.img ? 1 : p === 0 ? 0 : this.lifted === undefined ? 1 : clamp((now - this.lifted) / 520);
+    if (lift < 1 && this.lid.back) this.cover(g, this.lid.back, lift);
+    // what is on the glass is in front of all that is in the cup, also of flat cream
+    const glass = () => { this.syrup(g, true); if (this.face) this.put(g, this.face, 0, 0); };
+    const hung = [];
+    for (const t of this.top) {
+      if (t.t === "cream") {
+        if (!this.cream) continue;
+        if (left < 0.02 || !this.cream.pic.img) continue;
+        const { pic, low, high, wide: w } = this.cream, z = this.s / book.ppu;
+        g.save();
+        this.inside(g);
+        if (left < 0.12) g.globalAlpha = left / 0.12;
+        // what is nearer is lower in the picture. That stays, also where a lid presses the cream flat.
+        const near = w * this.sin, was = pic.low * cos - pic.wide * this.sin, tall = ((high - low) * cos + near) / Math.max(0.01, pic.high * cos - was), at = was + (base - low * cos + near) / tall;
+        g.translate(this.X(0), this.Y(base + sink));
+        g.scale(w / pic.wide * narrow * (piped ? 0.5 + 0.5 * left : 1), tall * left);
+        g.drawImage(pic.img, -pic.x * z, -(pic.y - at * book.ppu) * z, pic.w * z, pic.h * z);
+        g.restore();
+      } else if (t.t === "straw") {
+        if (this.straw) this.tube(g, enter);
+      } else if (t.t === "drizzle") {
+        const thick = this.cream ? left : 1 - smooth(0.4, 0.7, p);
+        if (thick > 0.05) { g.save(); this.inside(g); this.drizzle(g, t, q => [q[0] * narrow, settle(q[1])], thick); g.restore(); }
+      } else if (t.dips > -0.3) { this.long(g, t, now, Math.max(t.y, settle(t.dips))); hung.push(t); }
+      else if (t.t === "wedge" && !this.lid?.back) hung.push(t);
+      else if (t.t === "wedge") {      // a dome closes over it, so it stands inside the rim
+        g.save(); g.beginPath();
+        g.rect(0, 0, g.canvas.width, this.Y(shape.h * cos - Math.sqrt(Math.max(0, shape.rim ** 2 - t.x ** 2)) * this.sin)); g.clip();
+        this.morsel(g, t, t.x, t.y, now);
+        g.restore();
+      }
+      else if (t.guest && lift < 1) continue;
+      else this.morsel(g, t, t.x * narrow, settle(t.y), now);
+    }
+    // the near half of the rim, in front of what is in the cup, and then what hangs over it
+    glass();
+    const middle = this.Y(shape.h * cos);
+    g.save(); g.beginPath(); g.rect(0, middle, g.canvas.width, g.canvas.height); g.clip();
+    this.put(g, this.rim, 0, 0);
+    g.restore();
+    const hang = () => { for (const t of hung) {
+      if (t.t === "wedge") { this.morsel(g, t, t.x, t.y, now); continue; }
+      // a cane that hangs over the rim: what is above it, and what is outside the cup
+      const out = shape.rim * this.s;
+      g.save(); g.beginPath(); g.rect(0, 0, g.canvas.width, middle);
+      g.rect(0, middle, this.cx - out, g.canvas.height); g.rect(this.cx + out, middle, g.canvas.width, g.canvas.height); g.clip();
+      this.long(g, t, now, Math.max(t.y, settle(t.dips)));
+      g.restore();
+    } };
+    const film = lift < 1 && !this.lid.back;
+    if (!film) hang();
+
+    if (lift < 1) {
+      if (lift > 0) this.busy = true;
+      this.cover(g, this.lid.pic, lift);
+      if (film) hang();
+      for (const t of this.top) {
+        if (t.t === "straw" && this.straw) this.tube(g, (Math.max(this.lid.high, shape.h) - 0.005) * cos + lift * lift * 0.55);
+        else if (t.guest) this.morsel(g, t, t.x * narrow, settle(t.y), now);
+      }
+    }
+    if (this.straw) this.riding(g, now, enter);
+    this.moves = this.moves.filter(m => now - m.start < 800);
+
+    for (const c of this.crumbs) {
+      const t = (now - c.start) / 1000;
+      g.globalAlpha = clamp(1 - t / 0.6); g.fillStyle = c.color;
+      g.beginPath(); g.arc(this.X(c.x + c.vx * t), this.Y(c.y + c.vy * t - 2.6 * t * t), c.r * this.s, 0, 7); g.fill();
+    }
+    g.globalAlpha = 1;
+    this.crumbs = this.crumbs.filter(c => now - c.start < 600);
+    if (this.moves.length || this.crumbs.length || (this.lifted !== undefined && now - this.lifted < 520)) this.busy = true;
+  }
+
+  /// From here on nothing is drawn outside the glass, except above the rim.
+  inside(g) {
+    const { rows, turns, from, h } = this.shape, spot = j => this.Y((from + (h - from) * j / (rows - 1)) * this.cos);
+    g.beginPath(); g.rect(0, 0, g.canvas.width, this.Y(h * this.cos));
+    g.moveTo(this.X(this.radius(rows - 1, 0)), spot(rows - 1));
+    for (let j = rows - 1; j >= 0; j--) g.lineTo(this.X(this.radius(j, 0)), spot(j));
+    g.lineTo(this.X(0), this.Y(from * this.cos - 0.3));
+    for (let j = 0; j < rows; j++) g.lineTo(this.X(-this.radius(j, turns / 2)), spot(j));
+    g.closePath(); g.clip();
+  }
+
+  /// A lid, or one half of a dome, on its way up.
+  cover(g, pic, t) {
+    if (!pic.img) return;
+    const h = this.shape.h, z = this.s / book.ppu;
+    g.save();
+    g.globalAlpha = 1 - smooth(0.35, 1, t);
+    g.translate(this.X(0), this.Y(h * this.cos + t * t * 0.55)); g.scale(1, pic.high - h > 0.1 ? (this.lid.high - h) / (pic.high - h) : 1);
+    g.drawImage(pic.img, -pic.x * z, -(pic.y - h * this.cos * book.ppu) * z, pic.w * z, pic.h * z);
+    g.restore();
+  }
+
+  /// A candy cane or a skewer that stands in the drink, from a height upward.
+  long(g, t, now, from) {
+    g.save();
+    if (from > -1) { g.beginPath(); g.rect(0, 0, g.canvas.width, this.Y(from)); g.clip(); }
+    this.morsel(g, t, t.x, t.y, now);
+    g.restore();
+  }
+
+  drizzle(g, t, at, thick) {
+    const p = t.points.map(q => { const [x, y] = at(q); return [this.X(x), this.Y(y)]; }), w = 0.043 * this.s * (0.5 + 0.5 * thick);
+    g.save();
+    g.globalAlpha = smooth(0.05, 0.3, thick);
+    g.lineCap = g.lineJoin = "round";
+    const line = (dx, dy) => {
+      g.beginPath(); g.moveTo(p[0][0] + dx, p[0][1] + dy);
+      if (p.length === 1) g.lineTo(p[0][0] + dx + 0.1, p[0][1] + dy);
+      for (let i = 1; i < p.length; i++) {
+        if (i === p.length - 1) { g.lineTo(p[i][0] + dx, p[i][1] + dy); continue; }
+        g.quadraticCurveTo(p[i][0] + dx, p[i][1] + dy, (p[i][0] + p[i + 1][0]) / 2 + dx, (p[i][1] + p[i + 1][1]) / 2 + dy);
+      }
+      g.stroke();
+    };
+    g.strokeStyle = syrupy(t.color, 0.52); g.lineWidth = w; line(0, w * 0.1);
+    g.strokeStyle = syrupy(t.color, 0.9); g.lineWidth = w * 0.82; line(0, -w * 0.06);
+    g.strokeStyle = "rgba(255,255,255,.3)"; g.lineWidth = w * 0.2; line(-w * 0.06, -w * 0.22);
+    g.restore();
+  }
+}
+
+/// A round line through a few points.
+function soften(p) {
+  if (p.length < 3) return p;
+  const out = [], q = p.map(v => [...v]);
+  for (let i = 1; i < q.length; i++) q[i][0] -= Math.round((q[i][0] - q[i - 1][0]) / (2 * Math.PI)) * 2 * Math.PI;
+  for (let i = 0; i < q.length - 1; i++) {
+    const a = q[Math.max(0, i - 1)], b = q[i], c = q[i + 1], d = q[Math.min(q.length - 1, i + 2)], n = clamp(Math.ceil(Math.hypot((c[0] - b[0]) * 0.5, c[1] - b[1]) / 0.025), 1, 24);
+    for (let k = 0; k < n; k++) { const t = k / n; out.push(b.map((_, j) => 0.5 * (2 * b[j] + (c[j] - a[j]) * t + (2 * a[j] - 5 * b[j] + 4 * c[j] - d[j]) * t * t + (3 * b[j] - a[j] - 3 * c[j] + d[j]) * t * t * t))); }
+  }
+  out.push(q[q.length - 1]);
+  return out;
+}
+
+window.Boba = Boba;
+})();
