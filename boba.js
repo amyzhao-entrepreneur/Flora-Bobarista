@@ -4,7 +4,7 @@
 (() => {
 "use strict";
 
-const FORMAT = 1, LONGEST = 3000;
+const FORMAT = 2, LONGEST = 3000;
 const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
 const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); };
 const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
@@ -43,6 +43,7 @@ function readLink(text) {
   d.from = name();
   d.pours = list(r.get(4), () => ({ key: r.get(16), amount: r.get(8) / 255, blend: r.get(3) / 7 }));
   d.squeezed = r.get(1) === 1;
+  d.around = r.get(4);
   const inCup = bits => {
     const kinds = list(r.get(bits), () => r.get(16)), out = [];
     if (!kinds.length) return out;
@@ -59,13 +60,15 @@ function readLink(text) {
   d.pieces = inCup(5);
   d.ice = inCup(4);
   d.syrups = list(r.get(6), () => ({ kind: r.get(16), points: list(r.get(7), () => [r.get(8) / 255 * 2 * Math.PI, r.get(7) / 80, r.get(3) / 4 + 0.5]) }));
-  if (r.get(1)) d.cream = { key: r.get(16), view: r.get(3), low: r.y(), high: r.y(), wide: r.x() };
+  if (r.get(1)) d.cream = { key: r.get(16), view: r.get(3), low: r.y(), high: r.y(), wide: r.x(), over: r.get(4), pressed: r.get(3) };
+  if (d.cream?.over || d.cream?.pressed) d.cream.way = r.get(5);
   if (r.get(1)) d.straw = { key: r.get(16), foot: [r.x(), r.y()], tip: [r.x(), r.y()], dips: r.y() };
   if (r.get(1)) d.lid = { key: r.get(16), high: r.y() };
+  if (r.get(1)) d.ear = { key: r.get(16), view: r.get(6), x: r.x(), y: r.y(), behind: r.get(1) === 1 };
   const kinds = list(r.get(6), () => r.get(16));
   d.top = list(r.get(8), () => {
     switch (r.get(2)) {
-      case 0: return { t: "deco", kind: kinds[r.get(6)], view: r.get(9), x: r.x(), y: r.y() };
+      case 0: return { t: "deco", kind: kinds[r.get(6)], view: r.get(10), x: r.x(), y: r.y() };
       case 1: return { t: "drizzle", kind: r.get(16), points: list(r.get(7), () => [r.x(), r.y()]) };
       case 2: return { t: "special", key: r.get(16), x: r.x(), y: r.y(), scale: r.get(7) / 100, roll: (r.get(8) - 128) / 40, dips: r.y() };
       default:
@@ -73,7 +76,7 @@ function readLink(text) {
           case 0: return { t: "cream" };
           case 1: return { t: "straw" };
           case 2: return { t: "wedge", key: r.get(16), view: r.get(4), x: r.x(), y: r.y() };
-          default: throw new Error("unknown thing");
+          default: return { t: "deco", slid: true, kind: kinds[r.get(6)], view: r.get(10), x: r.x(), y: r.y(), roll: (r.get(5) - 16) / 12, behind: r.get(1) === 1 };
         }
     }
   });
@@ -102,8 +105,10 @@ function tone(l, t, magic) {
 
 // MARK: the pictures
 
-const book = window.BOBA_BOOK, byKey = {};
-for (const [id, p] of Object.entries(book.pictures)) byKey[+p.f] = Object.assign(p, { id });
+const book = window.BOBA_BOOK, byKey = {}, cupNames = new Set(Object.values(book.cups).map(c => c.id));
+for (const [id, p] of Object.entries(book.pictures)) (byKey[p.f & 65535] ??= []).push(Object.assign(p, { id, cup: id.split(":").find(x => cupNames.has(x)) }));
+/// The picture a link means. Two may have the same number, but never two of the same kind for the same cup (pack.py looks after that).
+const pick = (key, kinds, cup = "") => byKey[key]?.find(p => kinds.includes(p.id.split(":")[0]) && (!p.cup || p.cup === cup || p.cup === cup.split("~")[0]));
 for (const l of Object.values(book.liquids)) for (const k of ["deep", "base", "light"]) l[k] = hex(l[k]);
 
 const picture = src => new Promise((ok, no) => {
@@ -135,6 +140,10 @@ class Boba {
     const shape = book.cups[d.cup];
     if (!shape) throw new Error("newer");
     this.shape = shape;
+    // a cup that was turned has pictures of its own: "teddy-bear~3" is the bear, three steps around
+    const [base, side = 0] = shape.id.split("~");
+    this.base = base; this.side = +side;
+    this.bear = base === "teddy-bear"; this.petals = base === "flower-glass";
     this.sin = Math.sin(book.pitch); this.cos = Math.cos(book.pitch);
     this.needs = new Set();
     const need = p => { if (p) this.needs.add(p); return p; }, P = book.pictures;
@@ -142,8 +151,8 @@ class Boba {
     this.rim = need(P["rim:" + shape.id]);
     this.skin = need(P["skin:" + shape.id]);
     this.face = need(P["face:" + shape.id]);
-    this.front = need(P["front:" + shape.id]);      // the near petals of the flower glass
-    this.mist = this.front ? 0.04 : this.skin && !this.face ? 0.012 : 0;   // molded glass lightens what is behind it, dark colors most
+    this.front = need(P["front:" + shape.id]);      // the near petals of the flower glass, or an ear of the bear
+    this.mist = this.petals ? 0.04 : base === "milk-carton" ? 0.012 : 0;   // molded glass lightens what is behind it, dark colors most
 
     this.pours = d.pours.map(p => ({ ...p, liquid: book.liquids[p.key] })).filter(p => p.liquid && p.amount > 0);
     this.full = clamp(this.pours.reduce((s, p) => s + p.amount, 0));
@@ -151,29 +160,39 @@ class Boba {
     this.veil = this.pours.reduce((s, p) => s + p.amount * (p.liquid.opaque ? 0.22 : 0.08), 0) / Math.max(0.0001, this.full);
     this.magic = d.squeezed && this.pours.some(p => p.liquid.purple) ? 1 : 0;
 
-    this.pieces = d.pieces.map(p => { const k = book.toppings[p.kind]; return k && { ...p, r: k.r, pic: need(P["topping:" + k.id]) }; }).filter(p => p && p.pic);
-    this.ice = d.ice.map(p => { const k = book.ices[p.kind]; return k && { ...p, pic: need(P["ice:" + k.id]) }; }).filter(p => p && p.pic);
+    // in a cup that was turned a star or a bear is seen from another side
+    const around = id => d.around && P[`${id}~${d.around}`] || P[id];
+    this.pieces = d.pieces.map(p => { const k = book.toppings[p.kind]; return k && { ...p, r: k.r, pic: need(around("topping:" + k.id)) }; }).filter(p => p && p.pic);
+    this.ice = d.ice.map(p => { const k = book.ices[p.kind]; return k && { ...p, pic: need(around("ice:" + k.id)) }; }).filter(p => p && p.pic);
     this.syrups = d.syrups.map(s => ({ color: book.syrups[s.kind], points: s.points })).filter(s => s.color && s.points.length);
     // what the syrup does to the tea when it melts: its color, and how much of it there is
     const much = this.syrups.map(s => s.points.reduce((sum, q, i, all) => sum + (i ? Math.min(0.3, Math.hypot(0.5 * (q[0] - all[i - 1][0]), q[1] - all[i - 1][1])) : 0.04) * q[2], 0)), all = much.reduce((a, b) => a + b, 0);
     this.sweet = all && { share: Math.min(0.36, all * 0.1), color: this.syrups.reduce((c, s, i) => c.map((v, j) => v + plain(s.color)[j] * much[i] / all), [0, 0, 0]) };
     const cream = d.cream && book.creams[d.cream.key];
-    this.cream = cream && { ...d.cream, style: cream.style, pic: need(P[`cream:${cream.id}:${shape.id}:${d.cream.view}`]) };
+    const creamy = v => v >= 0 ? P[`cream:${cream.id}:${shape.id}:${v}`] || creamy(v - 1) : null;
+    this.cream = cream && { ...d.cream, style: cream.style, pic: need(creamy(d.cream.view)) };
     if (this.cream && !this.cream.pic) this.cream = null;
-    this.straw = d.straw && need(byKey[d.straw.key]) ? { ...d.straw, pic: byKey[d.straw.key] } : null;
-    this.lid = d.lid && need(byKey[d.lid.key]) ? { ...d.lid, pic: byKey[d.lid.key], back: need(P["back:" + byKey[d.lid.key].id]) } : null;
-    if (shape.id === "milk-carton" && this.lid && book.roofs) this.fold(need, P);
-    const film = this.lid && /^lid:.*flat/.test(this.lid.pic.id);
+    // cream on the outside of the cup: what ran over, and what a film pressed out
+    this.runs = this.cream ? [["o", d.cream.over], ["p", d.cream.pressed]].map(([k, n]) => ({ view: n - 1, over: k === "o", pic: n && need(P[`runs:${cream.id}:${base}:${d.cream.way}:${k}`]), far: n && k === "o" && need(P[`runs:${cream.id}:${base}:${d.cream.way}:b`]), back: n && need(P[`runs:${cream.id}:${base}:${d.cream.way}:${k === "o" ? "a" : "q"}`]) })).filter(r => r.pic && r.view < r.pic.n) : [];
+    this.wear(need, P);
+    const straw = d.straw && need(pick(d.straw.key, ["straw"])), lid = d.lid && need(pick(d.lid.key, ["lid", "flap"], shape.id));
+    this.straw = straw ? { ...d.straw, pic: straw } : null;
+    this.lid = lid ? { ...d.lid, pic: lid, back: need(P["back:" + lid.id]) } : null;
+    if (base === "milk-carton" && this.lid && book.roofs) this.fold(need, P);
+    else if (this.side && this.lid && /:flat/.test(this.lid.pic.id)) this.fit(need, P);
+    const film = this.lid && /:flat|^petals/.test(this.lid.pic.id);
     this.top = d.top.map(t => {
       if (t.t === "deco" || t.t === "drizzle") {
         const k = book.decorations[t.kind];
         if (!k) return null;
         if (t.t === "drizzle") return t.points.length ? { ...t, color: k.color } : null;
-        const pic = need(P["deco:" + k.id]);
-        return pic && t.view < (pic.n || 1) ? { ...t, pic, big: !!pic.b } : null;
+        // pictures of things that a film pressed thin are counted after the usual ones
+        const usual = P["deco:" + k.id], more = t.slid || !usual ? 0 : usual.n || 1, thin = !t.slid && t.view >= more;
+        const pic = P[(t.slid ? "slid:" : thin ? "thin:" : "deco:") + k.id], view = thin ? t.view - more : t.view;
+        return pic && view < (pic.n || 1) ? { ...t, view, pic: need(pic), big: !!pic.b } : null;
       }
       if (t.t === "special" || t.t === "wedge") {
-        const pic = need(byKey[t.key]);
+        const pic = need(pick(t.key, [t.t], shape.id));
         // on a sealed cup it stands on the film, only the sugar crust is part of the drink
         return pic ? { ...t, pic, big: !!pic.b, guest: film && t.t === "special" && !(t.dips > -0.3) && !/brulee/.test(pic.id) } : null;
       }
@@ -187,13 +206,37 @@ class Boba {
     this.crumbs = [];
   }
 
-  /// The milk carton has a roof instead of a lid: glass in the color of the straw, its folds and a fin. The back of it stands up while the carton is open.
+  /// The milk carton has a roof instead of a lid: glass in the color of the straw, its folds and a fin. The half that is at the back stands up while the carton is open.
   fold(need, P) {
-    const { id, high } = this.lid.pic, color = id.split(":").pop(), up = this.lid.high - high;
-    this.flap = need(P["flap:milk-carton:" + color]);
+    const { id, high } = this.lid.pic, color = id.split(":").pop(), up = this.lid.high - high, end = this.side ? "~" + this.side : "";
+    this.flap = need(P[this.side ? "flap:" + this.shape.id : "flap:milk-carton:" + color]);
+    if (this.side) this.fin = this.dye(need(P["flapfin:" + this.shape.id]), color, 0.35);
     if (id.startsWith("flap:")) { this.lid = null; return; }
     const i = book.roofs.reduce((best, tall, i) => Math.abs(tall - book.roofs[0] - up) < Math.abs(book.roofs[best] - book.roofs[0] - up) ? i : best, 0);
-    Object.assign(this.lid, { up, tint: hex(color).map(v => 1 - (1 - (1 - (1 - v) * 0.2925) ** 0.45) * 0.5), back: need(P["back:roof:" + i]), roof: need(P["roof:" + i]), folds: need(P["folds:" + i]) });
+    Object.assign(this.lid, { up, tint: hex(color).map(v => 1 - (1 - (1 - (1 - v) * 0.2925) ** 0.45) * 0.5), back: need(P[`back:roof:${i}${end}`]), roof: need(P[`roof:${i}${end}`]), folds: need(P[`folds:${i}${end}`]) });
+    if (this.side) this.lid.pic = this.dye(need(P["fin:" + this.shape.id]), color, 0.35);
+  }
+
+  /// A flat lid on a cup that is not round and stands turned. The film is the same from every side, and the rim comes from the picture of the cup.
+  fit(need, P) {
+    const { id } = this.lid.pic, flower = this.bear && id.includes("flatColor");
+    const pic = flower ? this.dye(need(P["petals:" + this.side % 3]), id.split(":").pop(), 0.6) : need(P["film:" + id]);
+    if (pic) Object.assign(this.lid, { pic, bare: !flower, button: flower && need(P.button) });
+  }
+
+  /// The flower at the ear of the bear.
+  wear(need, P) {
+    const e = this.d.ear, name = e && pick(e.key, ["ear"])?.id;
+    if (!name) return;
+    const part = Math.floor(e.view / 8), pic = need(P[part ? `${name}~${part}` : name]);
+    if (pic) this.ear = { ...e, pic, view: e.view % 8 };
+  }
+
+  /// Something that was drawn in white and gets the color of the straw, `soft` parts of it white. The color goes on when the picture is there.
+  dye(pic, color, soft) { return pic && { ...pic, img: null, white: pic, tint: hex(color).map(v => v + (1 - v) * soft) }; }
+  dyed(pic) {
+    if (pic?.white && !pic.img && pic.white.img) pic.img = this.tinted(pic.white, pic.tint).img;
+    return pic;
   }
 
   /// White glass in a color.
@@ -216,7 +259,7 @@ class Boba {
     for (const t of this.top) if (t.pic) y = Math.max(y, t.y + (t.pic.y / book.ppu));
     return y + 0.05;
   }
-  get width() { return Math.max(this.cupPicture.w / book.ppu, (this.front?.w || 0) / book.ppu, 1.3); }
+  get width() { return Math.max(this.cupPicture.w / book.ppu, (this.petals && this.front?.w || 0) / book.ppu, 1.3); }
 
   // MARK: what happens when. `sipped` runs from 0 (full) to 1 (empty).
 
@@ -298,6 +341,7 @@ class Boba {
 
   /// The color of the tea at a level of the cup and a direction around it, with every pour blended in.
   color(f, a) {
+    a += (this.d.around || 0) * Math.PI / 6;       // it went around with the cup
     const t = f / 0.9, first = this.pours[0];
     let c = tone(first.liquid, t, this.magic), below = first.amount;
     for (let k = 1; k < this.pours.length; k++) {
@@ -418,8 +462,8 @@ class Boba {
       this.ribbon(i, run, s.color);
     }
     // it lies under the shine and the folds of the glass
-    if (front && this.mist && this.skin.img) { i.globalCompositeOperation = "source-atop"; this.put(i, this.skin, 0, 0); i.globalCompositeOperation = "source-over"; }
-    const strong = there * (front ? 1 : 0.85) * (this.face ? 0.78 : 1), soft = 4 * smooth(0.02, 0.42, p), step = Math.floor(soft), part = soft - step;
+    if (front && this.mist && this.skin?.img) { i.globalCompositeOperation = "source-atop"; this.put(i, this.skin, 0, 0); i.globalCompositeOperation = "source-over"; }
+    const strong = there * (front ? 1 : 0.85) * (this.bear ? 0.78 : 1), soft = 4 * smooth(0.02, 0.42, p), step = Math.floor(soft), part = soft - step;
     const put = (k, alpha) => {
       if (alpha <= 0.004) return;
       g.save();
@@ -447,10 +491,10 @@ class Boba {
     if (!run.length) return;
     let p = run.map(q => {
       const r = this.radius(this.row(q[1]), q[0] / (2 * Math.PI) * this.shape.turns) * 0.998;
-      return [this.X(r * Math.cos(q[0])), this.Y(q[1] * this.cos - r * Math.sin(q[0]) * this.sin), 2 * SYRUP * q[2] * this.s * (0.5 + 0.5 * Math.abs(Math.sin(q[0]))) * (this.face ? 0.8 : 1)];
+      return [this.X(r * Math.cos(q[0])), this.Y(q[1] * this.cos - r * Math.sin(q[0]) * this.sin), 2 * SYRUP * q[2] * this.s * (0.5 + 0.5 * Math.abs(Math.sin(q[0]))) * (this.bear ? 0.8 : 1)];
     });
     // syrup is thick: it does not follow every fold of the glass
-    for (let k = this.face ? 14 : 2; k > 0; k--) p = p.map((q, i) => i && i < p.length - 1 ? q.map((v, j) => (p[i - 1][j] + 2 * v + p[i + 1][j]) / 4) : q);
+    for (let k = this.bear ? 14 : 2; k > 0; k--) p = p.map((q, i) => i && i < p.length - 1 ? q.map((v, j) => (p[i - 1][j] + 2 * v + p[i + 1][j]) / 4) : q);
     // which way each spot of the line faces
     const side = p.map((q, i) => {
       const a = p[Math.max(0, i - 1)], b = p[Math.min(p.length - 1, i + 1)], x = b[0] - a[0], y = b[1] - a[1], l = Math.hypot(x, y) || 1;
@@ -487,10 +531,12 @@ class Boba {
       g.ellipse(0, -a, r * 1.02, round, 0, Math.PI, 0, true);
       g.lineTo(r * 1.2, -a); g.lineTo(r * 1.2, -b); g.closePath(); g.clip();
     }
-    // the open top keeps its shape, the rest is as long as it has to be
-    const head = 90, top = pic.y - pic.long * this.cos * book.ppu;
-    g.drawImage(pic.img, 0, 0, pic.w, top + head, -pic.x * z, -long - top * z, pic.w * z, (top + head) * z + 0.6);
-    g.drawImage(pic.img, 0, top + head, pic.w, pic.h - top - head, -pic.x * z, -long + head * z, pic.w * z, Math.max(1, long - head * z + (pic.h - pic.y) * z));
+    // the open top and the point keep their shape, what is between them is as long as it has to be
+    const head = 90, top = pic.y - pic.long * this.cos * book.ppu, tail = Math.round(pic.y - (pic.slant + 0.06) * book.ppu);
+    const part = (from, to, at, tall) => g.drawImage(pic.img, 0, from, pic.w, to - from, -pic.x * z, at, pic.w * z, tall);
+    part(0, top + head, -long - top * z, (top + head) * z + 0.6);
+    part(top + head, tail, -long + head * z, Math.max(1, long - head * z - (pic.y - tail) * z + 0.6));
+    part(tail, pic.h, (tail - pic.y) * z, (pic.h - tail) * z);
     g.restore();
   }
 
@@ -566,19 +612,30 @@ class Boba {
     // its shadow on the table
     g.save();
     g.translate(this.X(0.02), this.Y(-0.03)); g.scale(1, 0.24);
-    const r = (this.front ? this.sides(shape.rows * 0.6)[0][0] * 2.2 : this.cupPicture.w / book.ppu) * 0.52 * this.s, soft = g.createRadialGradient(0, 0, r * 0.35, 0, 0, r * 1.15);
+    const r = (this.petals ? this.sides(shape.rows * 0.6)[0][0] * 2.2 : this.cupPicture.w / book.ppu) * 0.52 * this.s, soft = g.createRadialGradient(0, 0, r * 0.35, 0, 0, r * 1.15);
     soft.addColorStop(0, "rgba(150,90,100,.30)"); soft.addColorStop(1, "rgba(150,90,100,0)");
     g.fillStyle = soft; g.fillRect(-r * 1.3, -r * 1.3, r * 2.6, r * 2.6);
     g.restore();
 
     // the lid comes off with the first sip
-    const lift = !this.lid || !this.lid.pic.img ? 1 : p === 0 ? 0 : this.lifted === undefined ? 1 : clamp((now - this.lifted) / 520);
+    const lift = !this.lid || !this.dyed(this.lid.pic).img ? 1 : p === 0 ? 0 : this.lifted === undefined ? 1 : clamp((now - this.lifted) / 520);
     if (this.flap?.img && lift > 0.3) {      // the back of the roof unfolds
       const k = smooth(0.3, 1, lift), foot = this.Y(shape.h * cos + shape.rim * this.sin);
       g.save(); g.translate(0, foot); g.scale(1, k); g.translate(0, -foot);
       this.put(g, this.flap, 0, 0);
+      if (this.fin) this.put(g, this.dyed(this.fin), 0, 0);
       g.restore();
     }
+    const flower = back => { if (this.ear && this.ear.behind === back) this.put(g, this.ear.pic, this.ear.x, this.ear.y, 1, this.ear.view); };
+    flower(true);
+    for (const t of this.top) if (t.slid && t.behind) this.morsel(g, t, t.x, t.y, now);
+    // cream on the outside of the cup goes back up over the rim as it is sipped, and so nothing of it stays there
+    const rest = this.creamLeft(), high = (shape.h + shape.lip) * cos + shape.rim * this.sin;
+    const shrinking = (pic, view) => { if (pic && rest > 0.02) this.fade(g, smooth(0.02, 0.4, rest), () => {
+      g.translate(0, this.Y(high)); g.scale(1, 0.25 + 0.75 * rest ** 0.8); g.translate(0, -this.Y(high));       // thin at the end, but never a flat line above the rim
+      this.put(g, pic, 0, 0, 1, view);
+    }); };
+    for (const { back, view } of this.runs) shrinking(back, view);
     this.put(g, this.cupPicture, 0, 0);
     this.syrup(g, false);
     const tank = this.tank ??= document.createElement("canvas"), i = tank.getContext("2d"), wet = f > 0.01;
@@ -647,10 +704,13 @@ class Boba {
     const enter = this.straw ? Math.max(this.straw.foot[1] + 0.01, settle(this.straw.dips)) : 0;
     if (lift < 1 && this.lid.roof && !this.lid.dyed) Object.assign(this.lid, { dyed: true, back: this.tinted(this.lid.back, this.lid.tint), roof: this.tinted(this.lid.roof, this.lid.tint) });
     if (lift < 1 && this.lid.back) this.cover(g, this.lid.back, lift);
+    const beyond = () => { for (const { far, view } of this.runs) if (far && left > 0.02) this.fade(g, smooth(0.02, 0.4, left), () => this.put(g, far, 0, 0, 1, view)); };
+    if (lift === 1 || this.lid.back) beyond();      // cream on the far side of the rim
     // what is on the glass is in front of all that is in the cup, also of flat cream
     const glass = () => { this.syrup(g, true); if (this.face) this.put(g, this.face, 0, 0); };
     const hung = [];
     for (const t of this.top) {
+      if (t.slid) continue;
       if (t.t === "cream") {
         if (!this.cream) continue;
         if (left < 0.02 || !this.cream.pic.img) continue;
@@ -682,10 +742,14 @@ class Boba {
     }
     // the near half of the rim, in front of what is in the cup, and then what hangs over it
     glass();
-    const middle = this.Y(shape.h * cos);
-    g.save(); g.beginPath(); g.rect(0, middle, g.canvas.width, g.canvas.height); g.clip();
-    this.put(g, this.rim, 0, 0);
-    g.restore();
+    const middle = this.Y(shape.h * cos), near = draw => { g.save(); g.beginPath(); g.rect(0, middle, g.canvas.width, g.canvas.height); g.clip(); draw(); g.restore(); };
+    near(() => this.put(g, this.rim, 0, 0));
+    // it lies over the edge of a film too, and below a screw cap: then it comes after the lid. Only the flower lid of the bear covers what was pressed out
+    const film = lift < 1 && !this.lid.back, screw = lift < 1 && /domeScrew/.test(this.lid.pic.id), petals = film && this.bear && /petals|flatColor/.test(this.lid.pic.id);
+    const outside = over => { for (const { pic, view } of this.runs.filter(r => r.over === over)) shrinking(pic, view); };
+    const slipped = () => { outside(false); for (const t of this.top) if (t.slid && !t.behind) this.morsel(g, t, t.x, t.y, now); };
+    if (!film && !screw) outside(true);
+    if (!film || petals) slipped();
     const hang = () => { for (const t of hung) {
       if (t.t === "wedge") { this.morsel(g, t, t.x, t.y, now); continue; }
       // a cane that hangs over the rim: what is above it, and what is outside the cup
@@ -695,19 +759,26 @@ class Boba {
       this.long(g, t, now, Math.max(t.y, settle(t.dips)));
       g.restore();
     } };
-    const film = lift < 1 && !this.lid.back;
     if (!film) hang();
 
     if (lift < 1) {
       if (lift > 0) this.busy = true;
       if (this.lid.roof) { this.cover(g, this.lid.roof, lift); this.cover(g, this.lid.folds, lift); }
-      this.cover(g, this.lid.pic, lift, this.lid.up);
+      this.cover(g, this.dyed(this.lid.pic), lift, this.lid.up);
+      if (this.lid.button) this.cover(g, this.lid.button, lift);
+      if (this.lid.bare && !lift) this.put(g, this.rim, 0, 0);
+      if (screw && !lift) near(() => this.put(g, this.rim, 0, 0));      // the cap stands inside the rim
+      if (film) beyond();
+      if (film || screw) outside(true);
+      if (film && !petals) slipped();
       if (film) hang();
       for (const t of this.top) {
         if (t.t === "straw" && this.straw) this.tube(g, (this.lid.roof ? shape.h + 0.89 * (this.lid.high - shape.h - 0.134) : Math.max(this.lid.high, shape.h) - 0.005) * cos + lift * lift * 0.55, this.lid.roof ? 0.6 : undefined);
         else if (t.guest) this.morsel(g, t, t.x * narrow, settle(t.y), now);
       }
+      if (this.lid.roof && this.straw) this.half(g, lift);
     }
+    flower(false);
     if (this.straw) this.riding(g, now, enter);
     if (this.front) this.put(g, this.front, 0, 0);
     this.moves = this.moves.filter(m => now - m.start < 800);
@@ -722,6 +793,18 @@ class Boba {
     if (this.moves.length || this.crumbs.length || (this.lifted !== undefined && now - this.lifted < 520)) this.busy = true;
   }
 
+  /// The straw comes out in the middle of the carton's fin: the half that is nearer is in front of it.
+  half(g, lift) {
+    const a = this.side * Math.PI / 12 - Math.PI / 3, way = Math.cos(a) < 0 ? -1 : 1, x = Math.sin(a) * way, z = Math.cos(a) * way;
+    if (z < 0.05) return;
+    const at = this.X(x * STRAW), top = this.Y(this.lid.high * this.cos + lift * lift * 0.55 - z * STRAW * this.sin), { width, height } = g.canvas;
+    g.save(); g.beginPath();
+    if (Math.abs(x) < 0.15) g.rect(0, top, width, height); else if (x < 0) g.rect(0, 0, at, height); else g.rect(at, 0, width - at, height);
+    g.clip();
+    this.cover(g, this.dyed(this.lid.pic), lift, this.lid.up);
+    g.restore();
+  }
+
   /// From here on nothing is drawn outside the glass, except above the rim.
   inside(g) {
     const { rows, from, h } = this.shape, spot = j => this.Y((from + (h - from) * j / (rows - 1)) * this.cos);
@@ -732,6 +815,8 @@ class Boba {
     for (let j = 0; j < rows; j++) g.lineTo(this.X(this.sides(j)[1][0]), spot(j));
     g.closePath(); g.clip();
   }
+
+  fade(g, alpha, draw) { g.save(); g.globalAlpha = alpha; draw(); g.restore(); }
 
   /// A lid, or one half of a dome, on its way up.
   cover(g, pic, t, up) {
