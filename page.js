@@ -7,6 +7,7 @@ const apple = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(
 const forWhom = apple ? "" : "For iPhone and iPad";
 
 let boba = null, holding = false, pointer = null, last = 0, running = false, saved = 0, turn = 0;
+let dragging = false, taps = 0, early = null, over = 0, sharp = 1;      // `over`: how far the canvas reaches up behind the words
 
 // MARK: words. The old ones leave before the new ones come.
 
@@ -45,6 +46,9 @@ function remembered() {
   try { v = Math.max(v, +localStorage.getItem(name()) || 0); } catch {}
   return Math.min(1, v);
 }
+// a straw that somebody put in stays in
+const strawIn = () => { try { return memory[name() + "-straw"] || localStorage.getItem(name() + "-straw") === "1"; } catch { return memory[name() + "-straw"]; } };
+function rememberStraw() { memory[name() + "-straw"] = true; try { localStorage.setItem(name() + "-straw", "1"); } catch {} }
 function remember() {
   const v = Math.max(boba.sipped, remembered());
   memory[name()] = v;
@@ -55,14 +59,29 @@ function remember() {
 // MARK: drawing
 
 function fit() {
-  const w = table.clientWidth, h = table.clientHeight, k = Math.min(3, window.devicePixelRatio || 1);
+  const w = table.clientWidth, k = sharp = Math.min(3, window.devicePixelRatio || 1);
+  // a straw that is dragged in needs room above the drink, up to the top of the page
+  over = boba?.reach ? Math.max(0, Math.round(table.getBoundingClientRect().top)) : 0;
+  canvas.style.top = -over + "px"; canvas.style.height = over ? `calc(100% + ${over}px)` : "";
+  const h = table.clientHeight + over;
   if (canvas.width !== Math.round(w * k) || canvas.height !== Math.round(h * k)) { canvas.width = Math.round(w * k); canvas.height = Math.round(h * k); }
   if (!boba) return;
+  const tall = table.clientHeight * k, wide = boba.reach ? boba.width / 2 + Math.max(boba.reach, boba.width / 2) : boba.width;
   // room for its shadow below
-  boba.s = Math.min(canvas.height / (boba.height + 0.34), canvas.width / (boba.width + 0.4));
-  boba.cx = canvas.width / 2;
-  boba.cy = canvas.height / 2 + (boba.height - 0.28) / 2 * boba.s;
+  boba.s = Math.min(tall / (boba.height + 0.34), canvas.width / (wide + (boba.reach ? 0.24 : 0.4)));
+  boba.cy = over * k + tall / 2 + (boba.height - 0.28) / 2 * boba.s;
+  center(performance.now());
   wake();
+}
+/// The drink stands in the middle, or together with the straw beside it.
+function center(now) {
+  let shift = 0;
+  if (boba.reach && (boba.beside || boba.settled)) {
+    const t = boba.beside ? 0 : Math.min(1, (now - boba.settled) / 600);
+    shift = Math.max(0, boba.reach - boba.width / 2) / 2 * (1 - t * t * (3 - 2 * t));
+    if (t < 1 && !boba.beside) boba.busy = true; else if (t === 1) boba.settled = 0;
+  }
+  boba.cx = canvas.width / 2 - shift * boba.s;
 }
 function wake() { if (!running) { running = true; last = 0; requestAnimationFrame(frame); } }
 function frame(now) {
@@ -72,12 +91,44 @@ function frame(now) {
   if (holding) {
     boba.sip(boba.sipped + dt / Boba.HOLD, now);
     ring.style.setProperty("--done", boba.sipped * 100);
+    Sip.level(boba.sipped);
     if (boba.sipped - saved > 0.05) remember();
     if (boba.sipped >= 1) finish();
   }
+  boba.busy = false;
+  if (boba.beside) {
+    const popped = boba.popped;
+    boba.carry(dt, now);
+    if (!popped && boba.popped) navigator.vibrate?.(12);
+    if (!boba.beside) ready();
+  }
+  center(now);
   g.clearRect(0, 0, canvas.width, canvas.height);
   boba.draw(g, now);
   if (holding || boba.busy) requestAnimationFrame(frame); else running = false;
+}
+
+// MARK: the straw
+
+function letGo() { dragging = false; table.classList.remove("dragging"); $("words").classList.remove("aside"); }
+function ready() {
+  const at = pointer !== null && !dragging && early;
+  letGo(); early = null;
+  if (!at) pointer = null;
+  rememberStraw();
+  canvas.setAttribute("aria-label", "The boba. Press and hold to sip.");
+  tell("Press and hold to sip");
+  if (at) press(...at);      // a finger that was already waiting on the cup
+}
+function take(x, y) {
+  early = null;
+  if (boba.way) { early = [x, y]; return; }
+  dragging = boba.grab(x * sharp, (y + over) * sharp, 30 * sharp);
+  if (dragging) { taps = 0; table.classList.add("dragging"); $("words").classList.add("aside"); }
+  // somebody who only taps gets it put in at the third time
+  else if (++taps > 2) boba.insert();
+  else boba.hop(performance.now());
+  wake();
 }
 
 // MARK: the finger
@@ -93,19 +144,23 @@ function press(x, y) {
   ring.style.setProperty("--done", boba.sipped * 100);
   ring.classList.add("on");
   tell("Keep holding to sip");
+  Sip.on(boba.sipped);
   wake();
 }
 function move(x, y) { ring.style.transform = `translate(${x}px, ${y}px)`; }
 function release() {
   pointer = null;
+  if (dragging) { letGo(); boba?.drop(); wake(); return; }
   if (!holding) return;
   holding = false;
+  Sip.off();
   ring.classList.remove("on");
   remember();
   if (boba.sipped < 1) tell("Press and hold to sip");
 }
 function finish() {
   holding = false; pointer = null;
+  Sip.finish();
   ring.classList.remove("on");
   remember();
   empty();
@@ -122,14 +177,18 @@ canvas.addEventListener("pointerdown", e => {
   if (pointer !== null || e.button > 0) return;
   pointer = e.pointerId;
   try { canvas.setPointerCapture(pointer); } catch {}
-  press(...place(e));
+  if (boba?.beside) take(...place(e)); else press(...place(e));
 });
-canvas.addEventListener("pointermove", e => { if (e.pointerId === pointer && holding) move(...place(e)); });
+canvas.addEventListener("pointermove", e => {
+  if (e.pointerId !== pointer) return;
+  const [x, y] = place(e);
+  if (dragging) { boba.drag(x * sharp, (y + over) * sharp); wake(); } else if (holding) move(x, y);
+});
 for (const t of ["pointerup", "pointercancel", "lostpointercapture"]) canvas.addEventListener(t, e => { if (e.pointerId === pointer) release(); });
 // a long press must not mark text, open a menu, zoom or scroll
 for (const t of ["touchstart", "touchmove", "touchend"]) canvas.addEventListener(t, e => { if (e.cancelable) e.preventDefault(); }, { passive: false });
 for (const t of ["contextmenu", "selectstart", "dragstart"]) table.addEventListener(t, e => e.preventDefault());
-canvas.addEventListener("keydown", e => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); if (!e.repeat) press(table.clientWidth / 2, table.clientHeight * 0.6); } });
+canvas.addEventListener("keydown", e => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); if (e.repeat) return; if (!boba?.beside) press(table.clientWidth / 2, table.clientHeight * 0.6); else if (!boba.way) { boba.insert(); wake(); } } });
 canvas.addEventListener("keyup", e => { if (e.key === " " || e.key === "Enter") release(); });
 canvas.addEventListener("blur", release);
 window.addEventListener("blur", release);
@@ -143,7 +202,7 @@ if (window.ResizeObserver) new ResizeObserver(fit).observe(table);
 async function open() {
   const mine = ++turn, text = location.hash.slice(1);
   release();
-  boba = null;
+  boba = null; taps = 0; early = null;
   document.body.classList.remove("ready", "home");
   table.classList.remove("empty");
   $("get").hidden = $("open").hidden = $("more").hidden = true;
@@ -161,10 +220,11 @@ async function open() {
     boba = b;
     saved = remembered();
     if (saved > 0) boba.sip(saved, 0, true);
+    if (boba.beside) { boba.lean(); if (saved > 0 || strawIn()) { boba.beside = false; boba.pose(0, 0, 0); boba.straw.out = false; } }
     canvas.setAttribute("role", "button"); canvas.tabIndex = 0;
-    canvas.setAttribute("aria-label", "The boba. Press and hold to sip.");
+    canvas.setAttribute("aria-label", boba.beside ? "The boba, with its straw beside it. Press to put the straw in." : "The boba. Press and hold to sip.");
     fit();
-    if (saved >= 1) empty(); else say("A boba for " + (alone(boba.d.to) || "you"), "From " + (alone(boba.d.from) || "a friend"), "Press and hold to sip");
+    if (saved >= 1) empty(); else say("A boba for " + (alone(boba.d.to) || "you"), "From " + (alone(boba.d.from) || "a friend"), boba.beside ? "Drag the straw into the boba" : Sip.needsTap() ? "Tap to start" : "Press and hold to sip");
     requestAnimationFrame(() => document.body.classList.add("ready"));
   } catch (e) {
     if (mine !== turn) return;
