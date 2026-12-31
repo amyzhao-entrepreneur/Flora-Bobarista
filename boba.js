@@ -221,6 +221,13 @@ class Boba {
       }
       return t;
     }).filter(Boolean);
+    // a cane that hangs over the near side of the rim comes twice: the second one says what of it is in front of the glass
+    this.top = this.top.filter((t, i, all) => {
+      const of = t.t === "special" && t.shore && !(t.dips > -0.3) && all.slice(0, i).findLast(u => u.t === "special" && u.pic === t.pic && u.dips > -0.3);
+      if (of) of.hook = t.shore;
+      return !of;
+    });
+    for (const t of this.top) if (t.dips > -0.3) t.deep = this.depth(t);
     if (this.straw && !this.top.some(t => t.t === "straw")) this.top.push({ t: "straw" });
     const inFront = this.top.findIndex(t => t.t === "straw");
     if (inFront >= 0) this.top.forEach((t, i) => { if (i < inFront) t.beyond = true; else if (t.t === "drizzle") t.over = true; });
@@ -229,6 +236,17 @@ class Boba {
     this.sipped = 0;
     this.moves = [];
     this.crumbs = [];
+  }
+
+  /// How far in front of the middle of the cup the lower end of a cane or a skewer is. The link does not say it, but how it is turned and where it is seen do.
+  depth(t) {
+    const cane = /^special:candy/.test(t.pic.id), out = cane ? 0.1 : 0.05, a = (t.side || 0) * Math.PI / 12, c = Math.cos(a), s = Math.sin(a);
+    if (cane && this.lid?.back || Math.abs(c) < 0.35) {
+      if (!cane) return 0.02;
+      const foot = this.shape.wall + 0.052 + (this.lid?.back && this.cream ? 0.2 : 0);
+      return Math.max(-0.6, Math.min(0.6, (foot * this.cos - t.y) / this.sin));
+    }
+    return out * c - (t.x - out * s) / c * s;
   }
 
   /// The milk carton has a roof instead of a lid: glass in the color of the straw, its folds and a fin. The half that is at the back stands up while the carton is open.
@@ -843,15 +861,13 @@ class Boba {
     }
     // a straw that is not in yet is in front of everything
     const inIt = this.straw && !(this.beside && this.straw.out);
-    if (inIt || this.top.some(t => t.dips > -0.3)) inside.push({ z: 0.02, tall: true });      // the straw, and a skewer or cane also without it
+    if (inIt) inside.push({ z: 0.02, tall: true });
+    for (const t of this.top) if (t.dips > -0.3) inside.push({ z: t.deep, long: t });      // a skewer or a cane, also without the straw
     inside.sort((a, b) => a.z - b.z);
     empty();
     for (const q of inside) {
-      if (q.tall) {
-        if (inIt) this.tube(i, this.milky && wet ? surface : -1);
-        for (const t of this.top) if (t.dips > -0.3) this.long(i, t, now, this.milky && wet ? surface : -1);
-        continue;
-      }
+      if (q.tall) { this.tube(i, this.milky && wet ? surface : -1); continue; }
+      if (q.long) { this.long(i, q.long, now, this.milky && wet ? surface : -1); continue; }
       i.globalAlpha = q.fade ?? 1;
       this.put(i, q.piece.pic, q.at[0], q.at[1], q.k || 1, q.piece.number % (q.piece.pic.n || 1));
       i.globalAlpha = 1;
@@ -944,7 +960,7 @@ class Boba {
     const slipped = () => { outside(false); for (const t of this.top) if (t.slid && !t.behind) this.morsel(g, t, t.x, t.y, now); };
     if (!film && !screw) outside(true);
     if (!film || petals) slipped();
-    const hang = under => { for (const t of hung) {
+    const hang = (under, only) => { for (const t of only || hung) {
       if (under && t.t !== "wedge") continue;
       if (t.t === "wedge") {
         if (petals && !under && Math.abs(t.x) > 0.1) {      // the flower lid of the bear closes over the inner half
@@ -966,12 +982,14 @@ class Boba {
         if (!hides) { g.save(); g.beginPath(); inner(0.05 * this.s); g.clip(); near(() => this.put(g, this.rim, 0, 0)); g.restore(); }
         continue;
       }
-      // a cane that hangs over the rim: what is above it, and what is outside the cup
+      // a cane that hangs over the rim: what is outside the cup, and above a film all that is over the rim
       const out = shape.rim * this.s;
-      g.save(); g.beginPath(); if (film || !t.beyond || !inIt) g.rect(0, 0, g.canvas.width, middle);      // (a straw in front of it stays in front)
-      g.rect(0, middle, this.cx - out, g.canvas.height); g.rect(this.cx + out, middle, g.canvas.width, g.canvas.height); g.clip();
+      g.save(); g.beginPath(); if (film) g.rect(0, 0, g.canvas.width, middle);
+      if (!t.hook) { g.rect(0, middle, this.cx - out, g.canvas.height); g.rect(this.cx + out, middle, g.canvas.width, g.canvas.height); }
+      g.clip();
       this.rising(g, t, now, settle);
       g.restore();
+      if (t.hook) { g.save(); this.ashore(g, t.hook, this.middle(t), y => y); this.morsel(g, t, t.x, t.y, now); g.restore(); }      // and what hangs down in front of the glass
     } };
     if (!film) hang();
 
@@ -990,9 +1008,9 @@ class Boba {
       if (film) beyond();
       if (film || screw) outside(true);
       if (film && !petals) slipped();
-      if (film) hang();
       for (const t of this.top) {
-        if (t.t === "straw" && inIt) this.tube(g, (this.lid.roof ? shape.h + 0.89 * (this.lid.high - shape.h - 0.134) : Math.max(this.lid.high, shape.h) - 0.005) * cos + lift * lift * 0.55, this.lid.roof ? 0.6 : undefined);
+        if (film && hung.includes(t)) hang(false, [t]);
+        else if (t.t === "straw" && inIt) this.tube(g, (this.lid.roof ? shape.h + 0.89 * (this.lid.high - shape.h - 0.134) : Math.max(this.lid.high, shape.h) - 0.005) * cos + lift * lift * 0.55, this.lid.roof ? 0.6 : undefined);
         else if (t.guest) this.morsel(g, t, t.x * narrow, settle(t.y), now);
       }
       if (this.lid.roof && inIt) this.half(g, lift);
@@ -1268,10 +1286,22 @@ class Boba {
 
   /// What is seen of a candy cane or a skewer above the drink. In piped cream it ends where the cream begins, spot by spot.
   rising(g, t, now, settle, narrow = 1) {
-    if (!t.shore) return this.long(g, t, now, Math.max(t.y, settle(t.dips)));
-    const { top, rows } = t.shore, last = rows[0].length - 1;
-    const X = i => this.X(t.x * narrow + (i === 0 ? -0.4 : i === last ? 0.4 : (i - last / 2) * 0.04)), Y = j => this.Y(settle(top - j * 0.04));
+    if (!t.shore) return this.long(g, t, now, settle(t.dips));
     g.save();
+    this.ashore(g, t.shore, this.middle(t) * narrow, settle);
+    // a skewer stands where it is, everything else goes down with the cream
+    this.morsel(g, t, t.x * narrow, t.t === "deco" ? settle(t.y) : t.y, now);
+    g.restore();
+  }
+  /// The middle of the little grid around something: a cane is wide only at its upper end, so there it is around that.
+  middle(t) {
+    if (!/^special:candy/.test(t.pic.id)) return t.x;
+    return t.x + Math.tan(t.roll) * ((this.shape.h + 0.1) * this.cos - t.y) + 0.12 * Math.cos(t.side * Math.PI / 12) * (/:left/.test(t.pic.id) ? -1 : 1);
+  }
+  /// From here on only what the grid shows is drawn.
+  ashore(g, { top, rows }, x, settle) {
+    const last = rows[0].length - 1;
+    const X = i => this.X(x + (i === 0 ? -0.4 : i === last ? 0.4 : (i - last / 2) * 0.04)), Y = j => this.Y(settle(top - j * 0.04));
     g.beginPath(); g.rect(0, 0, g.canvas.width, Y(0));
     for (let j = 0; j + 1 < rows.length; j++) for (let i = 0; i < last; i++) {
       const spots = [[i, j], [i + 1, j], [i + 1, j + 1], [i, j + 1]].map(([a, b]) => [X(a), Y(b), rows[b][a] - 3.5]), line = [];
@@ -1284,9 +1314,6 @@ class Boba {
       if (line.length) g.closePath();
     }
     g.clip();
-    // a skewer stands where it is, everything else goes down with the cream
-    this.morsel(g, t, t.x * narrow, t.t === "deco" ? settle(t.y) : t.y, now);
-    g.restore();
   }
 
   /// A candy cane or a skewer that stands in the drink, from a height upward.
