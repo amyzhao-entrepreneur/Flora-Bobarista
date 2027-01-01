@@ -4,7 +4,7 @@
 (() => {
 "use strict";
 
-const FORMATS = [2, 3], SHORT = 4, LONGEST = 3000;
+const FORMATS = [2, 3], SHORT = 4, NOTE = 5, LONGEST = 3000;
 const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
 const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); };
 const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
@@ -38,7 +38,8 @@ function readLink(text) {
   for (const c of bytes) sum = Math.imul(sum ^ c, 16777619) >>> 0;
   if (((sum ^ sum >>> 16) & 255) !== all[all.length - 1]) throw new Error("damaged");
 
-  if (bytes[0] === SHORT * 16) return readShort(bytes.subarray(1));
+  // format 5 is format 4 with a note after the two names
+  if (bytes[0] === SHORT * 16 || bytes[0] === NOTE * 16) return readShort(bytes.subarray(1), bytes[0] === NOTE * 16);
 
   const r = new Bits(bytes), list = (n, make) => Array.from({ length: n }, make);
   const format = r.get(4);
@@ -157,10 +158,11 @@ class Packed {
   }
 }
 
-function readShort(bytes) {
+function readShort(bytes, noted) {
   const r = new Packed(bytes), list = (n, make) => Array.from({ length: n }, make), L = LEVELS[r.u(16)];
   if (!L) throw new Error("newer");
   const d = { serial: r.u(4096) * 4096 + r.u(4096), cup: r.key(KNOWN.cups), to: r.name(), from: r.name() };
+  d.note = noted ? r.name() : "";
   d.pours = list(r.s("pours", 16), () => ({ key: r.key(KNOWN.liquids), amount: r.u(256) / 255, blend: r.s("blend", 8) / 7 }));
   d.squeezed = r.yes("squeezed");
   d.around = r.s("around", 12);

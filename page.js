@@ -7,6 +7,7 @@ const apple = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(
 const forWhom = apple ? "" : "For iPhone and iPad";
 
 let boba = null, holding = false, pointer = null, last = 0, running = false, saved = 0, turn = 0;
+let sealed = false;      // a note lies in front of the boba and has to be read first
 let dragging = false, taps = 0, early = null, over = 0, sharp = 1;      // `over`: how far the canvas reaches up behind the words
 
 // MARK: words. The old ones leave before the new ones come.
@@ -134,7 +135,7 @@ function take(x, y) {
 // MARK: the finger
 
 function press(x, y) {
-  if (!boba || holding || boba.sipped >= 1) return;
+  if (sealed || !boba || holding || boba.sipped >= 1) return;
   // the same boba may be open on another page of this browser
   const before = remembered();
   if (before > boba.sipped) boba.sip(before, 0, true);
@@ -174,7 +175,7 @@ function empty() {
 
 const place = e => { const r = table.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
 canvas.addEventListener("pointerdown", e => {
-  if (pointer !== null || e.button > 0) return;
+  if (sealed || pointer !== null || e.button > 0) return;
   pointer = e.pointerId;
   try { canvas.setPointerCapture(pointer); } catch {}
   if (boba?.beside) take(...place(e)); else press(...place(e));
@@ -188,7 +189,7 @@ for (const t of ["pointerup", "pointercancel", "lostpointercapture"]) canvas.add
 // a long press must not mark text, open a menu, zoom or scroll
 for (const t of ["touchstart", "touchmove", "touchend"]) canvas.addEventListener(t, e => { if (e.cancelable) e.preventDefault(); }, { passive: false });
 for (const t of ["contextmenu", "selectstart", "dragstart"]) table.addEventListener(t, e => e.preventDefault());
-canvas.addEventListener("keydown", e => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); if (e.repeat) return; if (!boba?.beside) press(table.clientWidth / 2, table.clientHeight * 0.6); else if (!boba.way) { boba.insert(); wake(); } } });
+canvas.addEventListener("keydown", e => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); if (e.repeat || sealed) return; if (!boba?.beside) press(table.clientWidth / 2, table.clientHeight * 0.6); else if (!boba.way) { boba.insert(); wake(); } } });
 canvas.addEventListener("keyup", e => { if (e.key === " " || e.key === "Enter") release(); });
 canvas.addEventListener("blur", release);
 window.addEventListener("blur", release);
@@ -197,11 +198,48 @@ document.addEventListener("visibilitychange", () => { if (document.hidden) relea
 window.addEventListener("resize", fit);
 if (window.ResizeObserver) new ResizeObserver(fit).observe(table);
 
+// MARK: the note. It comes in an envelope with a heart on it, in front of the boba, and the first sip waits until it is open.
+
+const post = $("post"), envelope = $("envelope");
+function deliver(note, then) {
+  sealed = true; seal.then = then;
+  $("note").textContent = note;
+  post.classList.remove("open", "gone"); post.hidden = false;
+  document.body.classList.add("sealed");
+  envelope.disabled = false;
+  envelope.setAttribute("aria-label", "An envelope closed with a heart. Press to read the note.");
+  canvas.tabIndex = -1; canvas.setAttribute("aria-hidden", "true");
+}
+function seal() {}
+envelope?.addEventListener("click", () => {
+  if (!sealed || post.classList.contains("open")) return;
+  post.classList.add("open");
+  navigator.vibrate?.(12);
+  envelope.setAttribute("aria-label", "The note says: " + $("note").textContent);
+  tell("");
+  setTimeout(() => { if (sealed) $("close").focus({ preventScroll: true }); }, 1300);
+});
+$("close")?.addEventListener("click", () => {
+  if (!sealed || !post.classList.contains("open")) return;
+  putAway();
+  seal.then?.();
+});
+/// The boba is free. `now`: another link was opened meanwhile, so nothing has to melt away.
+function putAway(now) {
+  if (!post) return;       // a browser can still hold the page from before the notes for a few minutes
+  sealed = false;
+  document.body.classList.remove("sealed");
+  canvas.removeAttribute("aria-hidden");
+  post.classList.add("gone");
+  if (now) post.hidden = true; else setTimeout(() => { if (!sealed) post.hidden = true; }, 350);
+}
+
 // MARK: opening a link
 
 async function open() {
   const mine = ++turn, text = location.hash.slice(1);
   release();
+  putAway(true);
   boba = null; taps = 0; early = null;
   document.body.classList.remove("ready", "home");
   table.classList.remove("empty");
@@ -224,7 +262,13 @@ async function open() {
     canvas.setAttribute("role", "button"); canvas.tabIndex = 0;
     canvas.setAttribute("aria-label", boba.beside ? "The boba, with its straw beside it. Press to put the straw in." : "The boba. Press and hold to sip.");
     fit();
-    if (saved >= 1) empty(); else say("A boba for " + (alone(boba.d.to) || "you"), "From " + (alone(boba.d.from) || "a friend"), boba.beside ? "Drag the straw into the boba" : Sip.needsTap() ? "Tap to start" : "Press and hold to sip");
+    const hint = () => boba.beside ? "Drag the straw into the boba" : Sip.needsTap() ? "Tap to start" : "Press and hold to sip";
+    const greet = hint => say("A boba for " + (alone(boba.d.to) || "you"), "From " + (alone(boba.d.from) || "a friend"), hint);
+    if (boba.d.note && post) {
+      const reach = canvas.tabIndex;
+      deliver(boba.d.note, () => { canvas.tabIndex = reach; if (saved >= 1) empty(); else tell(hint()); });
+      greet("Tap the envelope to read your note");
+    } else if (saved >= 1) empty(); else greet(hint());
     requestAnimationFrame(() => document.body.classList.add("ready"));
   } catch (e) {
     if (mine !== turn) return;
