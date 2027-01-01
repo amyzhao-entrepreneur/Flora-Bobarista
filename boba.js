@@ -4,7 +4,7 @@
 (() => {
 "use strict";
 
-const FORMATS = [2, 3], LONGEST = 3000;
+const FORMATS = [2, 3], SHORT = 4, LONGEST = 3000;
 const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
 const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); };
 const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
@@ -26,7 +26,11 @@ class Bits {
   y() { return (this.get(9) - 40) / 100; }
 }
 
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]/g;       // signs that are not seen but move others around
+
 function readLink(text) {
+  // dots may be put into a link: Messages cuts one with more than 301 letters and digits in a row
+  text = (text || "").replace(/\./g, "");
   if (!text || text.length > LONGEST || !/^[A-Za-z0-9_-]+$/.test(text)) throw new Error("not a boba");
   const raw = atob(text.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - text.length % 4) % 4));
   const all = Uint8Array.from(raw, c => c.charCodeAt(0)), bytes = all.subarray(0, all.length - 1);
@@ -34,13 +38,15 @@ function readLink(text) {
   for (const c of bytes) sum = Math.imul(sum ^ c, 16777619) >>> 0;
   if (((sum ^ sum >>> 16) & 255) !== all[all.length - 1]) throw new Error("damaged");
 
+  if (bytes[0] === SHORT * 16) return readShort(bytes.subarray(1));
+
   const r = new Bits(bytes), list = (n, make) => Array.from({ length: n }, make);
   const format = r.get(4);
   if (!FORMATS.includes(format)) throw new Error("newer");
   const more = format > 2;       // since format 3: no straw yet, closed lids, the logo, powder, and a top that went around
   const d = { serial: r.get(32), cup: r.get(16) };
   const name = () => new TextDecoder().decode(Uint8Array.from(list(r.get(8), () => r.get(8))))
-    .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, "").trim();
+    .replace(CONTROL, "").trim();
   d.to = name();
   d.from = name();
   d.pours = list(r.get(4), () => ({ key: r.get(16), amount: r.get(8) / 255, blend: r.get(3) / 7 }));
@@ -91,6 +97,310 @@ function readLink(text) {
   });
   return d;
 }
+
+// MARK: short links. Since format 4 the whole drink is one very large number (BobaPack.swift in the game writes it, in the same
+// order). Every value takes exactly the room it needs, and those that come often take less: COMMON, and it learns while it goes.
+
+// how coarse a full drink is: the grid for what is in the cup and its steps of depth, the grid of the top, of syrup around and up, and of
+// drizzle; whether pictures, turns and rolls are told; and from which on the page puts some pieces in place by itself
+const LEVELS = [[1, 1, 1, 1, 1, 1, "pictures turns rolls"], [2, 1, 1, 1, 1, 1, "pictures turns rolls"], [2, 2, 2, 2, 2, 2, "pictures turns rolls"], [2, 2, 2, 2, 2, 2, "turns rolls"],
+  [3, 3, 3, 3, 3, 3, "turns"], [4, 4, 4, 3, 3, 3, ""], [4, 4, 4, 3, 3, 4, "page"], [5, 5, 4, 4, 4, 4, "page"], [5, 8, 5, 5, 4, 4, "page"], [6, 8, 5, 6, 4, 4, "page"], [6, 8, 5, 6, 5, 5, "page"],
+  [6, 8, 6, 7, 5, 5, "page"], [6, 8, 6, 8, 5, 6, "page"]].map(([grid, depth, top, around, up, drizzle, tells]) => ({ grid, depth, top, around, up, drizzle, ...Object.fromEntries(tells.split(" ").map(t => [t, true])) }));
+const LETTERS = " etaoinshrdlucmfwypvbgkjqxz'.,!-&0123456789";
+const WORK = 3e6;        // no real drink comes near this: a link made by hand must not keep the page busy
+const MOST = 260;        // so many pieces, and no more, does the page put into a cup by itself
+
+class Packed {
+  constructor(bytes) {   // the last byte is the lowest
+    this.x = []; this.learned = {}; this.was = {}; this.work = 0;
+    for (let i = bytes.length - 1; i >= 0; i -= 2) this.x.push(bytes[i] + (i ? bytes[i - 1] * 256 : 0));
+  }
+  /// One of `n` values that all come equally often.
+  u(n) { const x = this.x; if ((this.work += x.length + 1) > WORK) throw new Error("damaged"); let r = 0; for (let i = x.length - 1; i >= 0; i--) { r = r * 65536 + x[i]; x[i] = Math.floor(r / n); r %= n; } while (x.length && !x[x.length - 1]) x.pop(); return r; }
+  back(n, add) { const x = this.x; for (let i = 0; i < x.length; i++) { add += x[i] * n; x[i] = add % 65536; add = Math.floor(add / 65536); } while (add) { x.push(add % 65536); add = Math.floor(add / 65536); } }
+  pick(w, sum) { const r = this.u(sum); let c = 0, v = 0; while (c + w[v] <= r) c += w[v++]; this.back(w[v], r - c); return v; }
+  /// One of `n` values. `own` keeps count of its own.
+  s(name, n, own = name) {
+    const m = this.learned[own] ??= { w: Array.from({ length: n }, (_, i) => COMMON[name] ? COMMON[name][i] ?? 1 : 24) }; m.sum ??= m.w.reduce((a, b) => a + b, 0);
+    const v = this.pick(m.w, m.sum); m.w[v] += 24; m.sum += 24; return v;
+  }
+  yes(name) { return this.s(name, 2) === 1; }
+  /// A number that is mostly near 0: how many digits, then the digits, then on which side of 0.
+  n(name) {
+    const k = this.s(name, 12); if (!k) return 0;
+    const v = this.u(2 ** (k - 1)) + 2 ** (k - 1), minus = this.s(name + " back", 2, name + (this.was[name] ?? 0)); this.was[name] = minus ? 2 : 1; return minus ? -v : v;
+  }
+  h(name, usual) { return (this.n(name) + usual) / 100; }
+  key(all) { const i = this.u(all.length + 1); return i < all.length ? all[i] : this.u(65536); }
+  name() {
+    if (this.yes("is the café")) return "Flora Bobarista Café";
+    let out = "", up = true, last = 0;
+    for (let n = this.u(64); n > 0; n--) {
+      const k = this.s(last ? "sign" : "letter", LETTERS.length + 1);
+      if (k < LETTERS.length) { const l = LETTERS[k]; out += l >= "a" && l <= "z" && this.s(up ? "large first" : "large", 2) ? l.toUpperCase() : l; up = l === " "; last = 0; continue; }
+      if (this.s("sign near", 2)) last = (last >> 7) * 128 + this.u(128);
+      else { const k = this.s("sign from", 6); last = k === 5 ? this.u(544) * 2048 + this.u(2048) : [0x80, 0x4e00, 0x1f000, 0x200d, 0xfe0f][k] + this.u([0x780, 0x5200, 0x1000, 1, 1][k]); }
+      out += String.fromCodePoint(Math.min(last, 0x10ffff)); up = false;
+    }
+    return out.replace(CONTROL, "").trim();
+  }
+  /// Places on a grid, from its upper left to its lower right.
+  places(grid) {
+    let left = this.u(256); if (!left) return [];
+    const x = this.u(320) - 160, y = this.u(420) - 60, wide = this.u(320) + 1, tall = this.u(420) + 1, out = [];
+    for (let cell = 0; left; ) {
+      const rest = wide * tall - cell - 1;
+      if (rest > 0 && this.pick([left, rest], left + rest)) { cell++; continue; }
+      out.push([(x + cell % wide * grid) / 100, (y - Math.floor(cell / wide) * grid) / 100]); left--;
+    }
+    return out;
+  }
+}
+
+function readShort(bytes) {
+  const r = new Packed(bytes), list = (n, make) => Array.from({ length: n }, make), L = LEVELS[r.u(16)];
+  if (!L) throw new Error("newer");
+  const d = { serial: r.u(4096) * 4096 + r.u(4096), cup: r.key(KNOWN.cups), to: r.name(), from: r.name() };
+  d.pours = list(r.s("pours", 16), () => ({ key: r.key(KNOWN.liquids), amount: r.u(256) / 255, blend: r.s("blend", 8) / 7 }));
+  d.squeezed = r.yes("squeezed");
+  d.around = r.s("around", 12);
+  const inCup = (what, known) => {
+    const kinds = [], kind = (name, own) => { const k = r.s(name, 33, own); if (!k) kinds.push(r.key(known)); return kinds[(k || kinds.length) - 1]; };
+    const all = r.places(L.grid).map(([x, y], i) => {
+      if (!i) kinds.push(r.key(known));
+      const k = i ? kind("kind", what + "kind") : kinds[0], z = (r.s(`${what} deep ${L.depth}`, Math.floor(32 / L.depth) + 1) * L.depth - 16) / 20;
+      return { kind: k, number: L.pictures ? r.u(48) : i * 7 % 48, x, y, z };
+    });
+    if (L.page && what === "pieces") d.rest = list(r.s("fills", 32), () => ({ kind: kind("fill kind"), count: r.n("fill count"), low: r.s("fill low", 16) / 10, high: r.s("fill high", 16) / 10 }));
+    return all;
+  };
+  d.pieces = inCup("pieces", KNOWN.toppings);
+  d.ice = inCup("ice", KNOWN.ices);
+
+  // a line of syrup goes around the cup without a seam, and the picture needs it in parts that each lie within one turn
+  const sweets = []; let first = [0, 0], thick = 0;
+  d.syrups = list(r.u(128), () => {
+    let k = r.s("sweet", 64), x, y; if (!k) k = sweets.push(r.key(KNOWN.syrups));
+    const points = list(r.s("bends", 128) + 1, (_, j) => {
+      if (j) { x += r.n("sweet x"); y += r.n("sweet y"); } else { x = first[0] + r.n("sweet next"); y = first[1] + r.n("sweet top"); first = [x, y]; }
+      if (!j || !L.page) thick = r.s("thick", 8, "thick" + thick);
+      return [x * L.around / 255 * 2 * Math.PI, y * L.up / 80, thick / 4 + 0.5];
+    });
+    return withinTurns(points).map(points => ({ kind: sweets[k - 1], points }));
+  }).flat();
+
+  if (r.yes("cream")) { d.cream = { key: r.key(KNOWN.creams), view: r.s("cream view", 8), low: r.h("low", 94), high: r.h("high", 127), wide: r.h("wide", 52), over: r.s("ran", 16), pressed: r.s("pressed", 8) }; if (d.cream.over || d.cream.pressed) d.cream.way = r.u(32); }
+  if (r.yes("straw")) { const foot = [r.h("foot x", -13), r.h("foot y", 10)]; d.straw = { foot, beside: r.yes("beside"), key: r.key(KNOWN.straws), tip: [r.h("tip x", 7), r.h("tip y", 212)], dips: r.h("dips", 125) }; }
+  if (r.yes("lid")) d.lid = { key: r.key(KNOWN.lids), high: r.h("lid high", 150), shut: r.yes("shut") };
+  if (r.yes("ear")) d.ear = { key: r.key(KNOWN.ears), view: r.u(64), x: r.h("ear x", 0), y: r.h("ear y", 100), behind: r.yes("ear behind") };
+  if (r.yes("sticker")) d.sticker = { angle: r.u(512) / 512 * 2 * Math.PI, y: r.u(512) / 200, size: r.u(128) / 200 };
+  if (r.yes("logo")) d.logo = { symbol: r.u(32), color: r.u(4), back: r.u(16), symbolAt: [r.u(256) / 255, r.u(256) / 255], nameAt: [r.u(256) / 255, r.u(256) / 255], font: r.u(16), name: r.name() };
+  d.dust = list(r.s("dusts", 4), () => ({ key: r.key(KNOWN.decorations), shakes: r.u(8) }));
+  let was = d.dust.map(() => 0);
+  const under = () => was = was.map(v => v + r.n("under"));
+  const shore = () => {
+    if (!r.yes("shore")) return null;
+    const top = r.h("shore top", 150), rows = [];
+    for (let n = r.u(32), j = 0; j < n; j++) { rows.push([]); for (let i = 0; i < 11; i++) { const a = i ? rows[j][i - 1] : j ? rows[j - 1][0] : 3, b = j ? rows[j - 1][i] : a, k = i && j ? rows[j - 1][i - 1] : a; rows[j].push(r.s("shore", 8, "shore" + clamp(a + b - k, Math.min(a, b), Math.max(a, b)))); } }
+    return { top, rows };
+  };
+
+  const kinds = []; d.top = [];
+  const kind = () => { let k = r.s("deco kind", 64); if (!k) k = kinds.push({ key: r.key(KNOWN.decorations), spins: r.s("spins", 16), most: r.n("views") }); return k - 1; };
+  const view = (k, any) => { const { spins, most } = kinds[k], lean = r.s("lean", Math.max(0, most) + 1, "lean" + k) * spins; return lean + (L.turns ? r.u(Math.max(1, spins)) : any % Math.max(1, spins)); };
+  for (let what; (what = r.s("what", 8)); ) {
+    if (what === 1) {
+      r.places(L.top).forEach(([x, y], i) => { const k = kind(), v = view(k, i * 7 + 3); d.top.push({ t: "deco", kind: kinds[k].key, view: v, x, y, roll: L.rolls ? r.n("roll") / 12 : 0, under: under(), shore: shore() }); });
+      if (L.page) for (let n = r.s("top fills", 32); n > 0; n--) { const k = kind(), v = view(k, 0); d.top.push({ t: "rest", kind: kinds[k].key, count: r.n("fill count"), view: v, spins: Math.max(1, kinds[k].spins), under: was }); }
+    } else if (what === 2) {
+      let k = r.s("drizzle", 64), x, y; if (!k) k = kinds.push({ key: r.key(KNOWN.decorations), spins: 1, most: 0 });
+      const points = list(r.s("turns", 128) + 1, (_, j) => { if (j) { x += r.n("run x"); y += r.n("run y"); } else { x = r.u(320) - 160; y = r.u(420) - 60; } return [x * L.drizzle / 100, y * L.drizzle / 100]; });
+      d.top.push({ t: "drizzle", kind: kinds[k - 1].key, points, under: under() });
+    } else if (what === 3) d.top.push({ t: "special", key: r.key(KNOWN.specials), x: r.h("special x", 0), y: r.h("special y", 110), scale: r.n("scale") / 100 + 1, roll: r.n("special roll") / 40, dips: r.h("special dips", -40), side: r.u(32), shore: shore() });
+    else if (what === 4) d.top.push({ t: "wedge", key: r.key(KNOWN.specials), view: r.u(16), x: r.h("wedge x", 0), y: r.h("wedge y", 100), behind: r.yes("wedge behind") });
+    else if (what === 7) d.top.push({ t: "deco", slid: true, kind: kinds[kind()].key, view: r.u(1024), x: r.h("slid x", 0), y: r.h("slid y", 80), roll: r.n("slid roll") / 12, behind: r.yes("slid behind") });
+    else d.top.push({ t: what === 5 ? "cream" : "straw" });
+  }
+  if (r.x.length) throw new Error("damaged");
+  return d;
+}
+
+/// A line in parts that each lie within one turn of the cup, from 0 to all the way around.
+function withinTurns(all) {
+  const whole = 2 * Math.PI, turn = x => Math.floor(x / whole), out = []; let now = turn(all[0][0]), last = all[0], part = [[last[0] - now * whole, last[1], last[2]]];
+  for (const q of all.slice(1)) {
+    for (let guard = 0; turn(q[0]) !== now && guard < 40; guard++) {
+      const up = q[0] > last[0], k = ((up ? now + 1 : now) * whole - last[0]) / (q[0] - last[0] || 1), at = last.map((v, i) => v + (q[i] - v) * k);
+      part.push([up ? whole : 0, at[1], at[2]]); out.push(part); part = [[up ? 0 : whole, at[1], at[2]]]; now += up ? 1 : -1;
+    }
+    part.push([q[0] - now * whole, q[1], q[2]]); last = q;
+  }
+  if (part.length > 1 || !out.length) out.push(part);
+  const long = out.filter(p => p.some(q => Math.hypot(q[0] - p[0][0], q[1] - p[0][1]) > 1e-4)); return long.length ? long : [out[0]];
+}
+
+/// A very full cup says of some pieces only which, how many and between which heights. They go into the gaps between the others, always
+/// the same way for the same boba.
+function fillIn(d) {
+  const cup = book.cups[d.cup]; let seed = d.serial || 1, more = MOST;
+  if (!cup) return;
+  const dice = () => { seed = seed + 0x6d2b79f5 >>> 0; let t = Math.imul(seed ^ seed >>> 15, seed | 1); t ^= t + Math.imul(t ^ t >>> 7, t | 61); return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+  const mixed = rest => { const all = rest.flatMap(f => Array(clamp(f.count, 0, MOST)).fill(f)).slice(0, more); more -= all.length; for (let i = all.length - 1; i > 0; i--) { const j = dice() * (i + 1) | 0; [all[i], all[j]] = [all[j], all[i]]; } return all; };
+  // of some spots the one that is farthest from everything that is there
+  const spot = (all, r, near, enough, tries, any) => { let best, most = -Infinity; for (let i = 0; i < tries; i++) { const [x, y] = any(); let free = enough; for (const p of all) free = Math.min(free, Math.hypot(p.x - x, p.y - y) - near * (p.r + r)); if (free > most) { most = free; best = { x, y, r }; } } all.push(best); return best; };
+  if (d.rest?.length) {
+    const size = k => book.toppings[k]?.r ?? 0.07, all = d.pieces.map(p => ({ x: p.x, y: p.y, r: size(p.kind) }));
+    const round = y => Math.max(...cup.r[Math.round(clamp((y - cup.from) / (cup.h - cup.from)) * (cup.rows - 1))].map((r, i, row) => r * Math.sin(i / row.length * 2 * Math.PI))) / 1000, wide = (y, r) => Math.max(0.05, Math.min(round(y - r), round(y), round(y + r)) - r * 1.1);
+    // seen a little from above, the bottom of a round cup is lowest in the middle
+    const bottom = (x, y, r) => cup.from - book.pitch * Math.sqrt(Math.max(0, round(y) ** 2 - x * x)) + r;
+    d.pieces = [...d.pieces, ...mixed(d.rest).map(f => {
+      const r = size(f.kind), at = spot(all, r, 0.7, 0.15, 40, () => { const y = f.low + (f.high - f.low) * dice(), x = (dice() * 2 - 1) * wide(y, r); return [x, Math.max(y, bottom(x, y, r))]; });
+      return { kind: f.kind, number: dice() * 48 | 0, x: at.x, y: at.y, z: -0.1 + dice() * 0.4 };
+    })];
+  }
+  // on the top they lie between those whose place is known, turned like most of their kind
+  const top = []; let run = [];
+  const close = () => {
+    const rest = run.filter(t => t.t === "rest"), here = run.filter(t => t.t !== "rest"); run = [];
+    if (!rest.length || !here.length) { top.push(...here); return; }
+    const all = here.map(t => ({ x: t.x, y: t.y, r: 0.05 })), known = [...all], mid = ["x", "y"].map(k => known.reduce((s, p) => s + p[k], 0) / known.length), one = () => known[dice() * known.length | 0];
+    const put = mixed(rest).map(f => {
+      const p = spot(all, 0.05, 0.6, 0.5, 60, () => { const a = one(), b = one(), t = dice(); return [mid[0] + (a.x + (b.x - a.x) * t - mid[0]) * 0.95, mid[1] + (a.y + (b.y - a.y) * t - mid[1]) * 0.95]; });
+      const far = t => Math.hypot(t.x - p.x, t.y - p.y), near = here.filter(t => t.kind === f.kind).sort((a, b) => far(a) - far(b))[0];
+      return { t: "deco", kind: f.kind, view: Math.floor(f.view / f.spins) * f.spins + (dice() * f.spins | 0), x: p.x, y: p.y, roll: 0, under: near?.under ?? f.under, shore: null };
+    });
+    top.push(...[...put, ...here].map((t, i) => [t, i]).sort((a, b) => b[0].y - a[0].y || a[1] - b[1]).map(a => a[0]));
+  };
+  for (const t of d.top) if (t.t === "rest" || t.t === "deco" && !t.slid) run.push(t); else { close(); top.push(t); }
+  close(); d.top = top;
+}
+
+// Frozen on Dec 31, 2026: links that were sent are read with these. NEVER CHANGE THEM (the game has the same in BobaPackTables.swift).
+const KNOWN = { cups: [8653,9022,9591,9816,20021,23368,26935,28580,32352,34064,34950,35605,35666,36781,37122,38369,39692,40353,40662,41973,42090,44352,44755,45624,46411,50536,51474,51847,53153,53532,54187,55991,56864,57372,62957,63096,63603,64350,64423,64476,64563,64932,65082],
+  liquids: [605,638,2989,3823,4483,7430,8724,9015,11175,13151,14354,16467,16685,17746,17886,19059,19870,20662,20989,22879,26115,26495,26853,29340,30697,32056,34473,35566,35700,39219,40869,43518,44830,45097,47707,48178,48212,48633,51878,53420,55106,58683,58738,59517,59601,61214,61528,63021,63535,63612,63883,65051],
+  toppings: [4621,6703,8074,9139,11534,21740,23941,24711,25402,25446,27855,31114,45670,47197,48261,48685,53349,54689,57717,62164,63726,63949,64477,65162],
+  ices: [1576,3706,12427,18450,20044,52057,52127,65031],
+  syrups: [1734,2116,2758,9141,10248,11423,33544,34049,37222,37512,45070,46771,48021,48251,49580],
+  creams: [6224,42755,62673],
+  decorations: [8082,8366,9380,11297,11547,13075,14113,14799,16768,16903,16982,19120,19441,20006,21362,22386,22416,23210,24964,25317,26211,26566,26655,26848,26997,27018,27449,28467,28932,31438,32060,32143,32797,33238,33389,36415,37222,37437,38565,38639,39804,41878,41961,43130,43378,44809,46423,47504,49352,50476,52320,53079,56596,57541,60216,61143,62861],
+  straws: [3996,5501,5536,5543,6322,6502,6544,7030,7079,7279,7696,8761,9311,10584,10605,10808,13190,13376,15115,17431,17897,20599,21070,21282,23548,24937,27096,29142,31612,37882,39608,41255,42305,42371,43264,44291,45836,50201,52619,53682,54282,55142,55194,58433,58758,58776,61619,62480,62606,64317],
+  lids: [140,151,233,333,373,402,565,608,973,1013,1081,1415,1561,1715,1978,1986,2108,2212,2433,2650,2779,2805,2908,2975,3023,3167,3184,3291,3293,3467,3918,4487,4513,4545,4768,4879,5036,5360,5390,5539,5608,5897,5965,5993,6060,6197,6533,6592,6598,6648,6708,6734,7298,7302,7328,7642,7739,7755,7814,8290,8528,8633,9233,9263,9401,9454,10053,10543,10873,10946,11835,11882,11936,12197,12216,12487,12612,12625,13051,13231,13396,13916,14920,14945,15312,15361,15703,15824,16338,16493,16508,16572,16649,16817,16974,16993,17073,17180,17309,17607,17700,17829,17893,18003,18570,18659,18886,19039,19943,20032,20084,20099,20195,20263,20317,20418,20568,20865,20952,21000,21119,21136,21231,21302,21546,21690,21729,21877,22099,22242,22414,22537,22594,22888,23154,23254,23399,23510,23545,23601,23635,23682,23686,23743,23923,24204,25009,25013,25233,25285,25655,25674,25733,26347,26403,26494,26709,26827,27369,27474,27510,27560,27749,27891,27911,28004,28213,28254,28385,28619,28635,28653,29068,29090,29099,29166,29261,29283,29329,29780,29814,29850,30151,30260,30268,30339,30347,30461,30647,30795,30941,31237,31522,31532,31761,32162,32321,32435,32561,32800,32913,33242,33287,33877,33884,33985,34052,34200,34367,34407,34426,34466,35141,35155,35332,35464,35491,35622,35646,35750,35828,36102,36186,36363,37202,37540,37578,37810,37900,38396,38532,38690,38773,38845,39075,39361,39476,39874,39882,39944,39967,40152,40216,40600,40635,40850,40854,40917,41208,41527,42122,42183,42465,42491,42496,42684,42790,43062,43283,43604,43796,43823,43941,44002,44073,44324,44797,45111,45374,45503,45733,45734,45845,46028,46104,46297,46443,46449,46457,47007,47156,47793,47978,48147,48237,48733,48891,49059,49723,50075,50106,50278,50337,50433,50536,50673,50926,50966,51023,51081,51271,51272,51604,51654,51742,51851,51885,52427,52518,52882,53015,53153,53177,53319,53384,53398,53405,53782,53943,54035,54045,54642,54693,54856,54980,55001,55018,55197,55349,55451,55481,55820,55961,56112,56225,56252,56523,56553,56742,56918,56964,57118,57167,57287,57331,57731,57773,57794,57802,57837,58037,58118,58122,58126,58183,58400,58523,58742,58930,58972,59012,59058,59127,59150,59224,59281,59775,59845,59917,59986,60314,60379,60527,60615,61058,61077,61221,61591,61814,61993,62011,62040,62173,62245,62250,62363,62380,62403,62423,62443,62549,62778,62834,62933,63244,63352,63368,63455,63868,63894,64131,64152,64324,64578,64739,64940,65038,65169,65222,65294,65343,65482],
+  ears: [827,1620,1650,1775,2067,2236,2345,2562,3019,3034,3821,4499,4604,4976,5219,6530,6828,6933,7716,8834,9134,9292,9467,9644,10059,10383,10797,10855,10964,10968,11439,11677,11958,12078,12210,12274,12280,12317,12365,12369,12476,12587,12795,12806,13009,13166,13562,13600,13605,13751,13892,14116,14389,14496,14643,14787,14822,14874,15081,15500,15721,16107,16171,16202,16252,16326,16707,17510,17609,17677,18354,18871,19209,19237,19281,19563,19608,19842,19907,20056,20308,20487,20658,20781,20884,20917,20955,21182,21201,21290,21356,21528,21717,21830,21858,22019,22405,22417,22615,22698,22754,22789,22841,22957,23086,23229,23295,23321,23690,23900,24111,24520,24588,24830,24946,24984,25205,25315,25322,25453,25573,25706,25815,26080,26343,26478,26527,27672,27731,27789,27846,27957,28002,28578,28864,29405,29523,30123,30171,30217,30434,30453,30907,30912,31060,31093,31124,31130,31556,31681,31688,32049,32305,32414,32598,32891,33028,33089,33458,33625,34191,34351,34970,35325,35432,35640,35774,35827,36141,36378,36398,36551,36820,37060,37326,37359,37365,37608,37691,37728,37746,37847,37930,37936,38187,38484,38493,38593,38979,39382,39467,40205,40525,40752,40835,40888,41131,41432,42074,42442,42725,44043,44193,44343,44423,45038,45073,45544,45585,45710,45743,46396,46585,46971,47246,47524,47550,47819,48022,48300,48387,48984,49060,50654,50961,51332,52041,53084,53821,53980,54731,54795,55132,55246,55359,55378,55495,55567,55628,55672,55693,56035,56094,56301,56895,57111,57258,57850,57929,57932,58075,58098,58651,59174,59284,59767,60128,60529,60652,60688,60706,60914,61174,61281,61353,61468,61494,61571,61583,61652,61767,61899,62006,62248,62269,62433,62450,62502,62602,62673,63183,63248,63294,63488,63513,63600,63641,63747,63834,64086,64229,64394,64485,64746,64779,64857,65104,65247,65527],
+  specials: [858,899,970,1084,1296,1455,1661,2484,2511,2855,2857,2928,3121,3238,3597,3674,3738,5084,5279,5487,5996,7178,7356,7552,7925,7955,8117,8201,9461,9830,9969,10039,10090,10310,12410,12488,12570,14407,14539,15001,15115,15312,15432,15544,16680,17064,17371,17605,17682,17877,18038,18049,18145,18246,18503,18676,18730,18793,18974,18982,19121,19353,19440,19652,19656,19939,20233,20287,20315,21515,21705,23218,23384,23666,23777,23960,24007,24331,24365,24696,24813,25644,25862,26034,26413,26450,26523,26904,27381,27850,29532,29574,29735,29844,29865,29899,30229,31370,31489,31686,31751,31836,31892,31955,32051,32083,32238,32249,32480,32612,33226,33504,33912,34037,34142,34421,34765,36243,36337,36482,38652,39167,39760,41690,42675,43012,43155,43528,43838,44687,45875,46001,46174,46313,46452,46564,46669,46963,47047,47210,47424,47661,47838,48063,48093,48328,48347,48353,48359,48800,49038,49231,49250,49378,49393,49521,49592,49623,50257,50530,51085,51240,51534,51921,51930,53179,53461,54176,54835,55644,56055,56900,57016,57490,57697,57753,57951,58164,58334,58356,58929,58947,59385,59498,59840,60185,60664,60748,60779,61514,62356,62445,63239,63920,63998,64045,64077,64182,64387,64807,64894,65035,65099,65240,65246]};
+const COMMON = {"letter":[60,100,50,95,65,65,70,45,35,60,35,55,35,25,35,15,12,28,15,10,20,18,14,8,1,2,5,4,4,2,3,2,4,2,2,2,2,2,2,2,2,2,2,25],
+  "sign":[15,25,13,24,17,17,18,12,9,15,9,14,9,7,9,4,3,7,4,3,5,5,4,2,1,1,2,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,420],
+  "large first":[40,200],
+  "large":[230,8],
+  "sign near":[60,180],
+  "sign from":[60,90,60,20,30,10],
+  "is the café":[100,140],
+  "pours":[1,192,48,1,1,1,1,1,1,1,1,1,1,1,1,1],
+  "blend":[240,1,1,1,1,1,1,1],
+  "squeezed":[240,1],
+  "around":[174,9,11,4,11,2,6,5,1,1,12,5],
+  "pieces deep 1":[1,1,1,1,1,1,1,2,3,6,11,13,13,19,20,14,13,27,17,18,18,16,17,7,4,1,1,1,1,1,1,1,1],
+  "kind":[2,223,7,3,2,1,2,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
+  "ice deep 1":[1,1,1,1,1,2,1,1,1,5,15,20,20,15,13,16,17,16,12,17,18,24,13,5,2,1,2,1,1,1,1,1,1],
+  "sweet":[54,186,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
+  "bends":[1,128,88,14,1,7,2,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
+  "sweet next":[1,3,42,62,61,47,9,11,4,1,1,1],
+  "sweet next back":[230,10],
+  "sweet top":[193,1,1,1,2,17,18,10,1,1,1,1],
+  "sweet top back":[233,7],
+  "thick":[1,22,37,1,181,1,1,1],
+  "sweet x":[77,90,49,11,5,5,4,1,1,1,1,1],
+  "sweet x back":[120,120],
+  "sweet y":[1,1,6,60,127,43,3,1,1,1,1,1],
+  "sweet y back":[21,219],
+  "cream":[38,202],
+  "straw":[31,209],
+  "foot x":[58,1,3,32,137,3,6,1,1,1,1,1],
+  "foot x back":[195,45],
+  "foot y":[134,99,7,1,1,1,1,1,1,1,1,1],
+  "beside":[215,25],
+  "tip x":[133,4,7,55,1,4,37,1,1,1,1,1],
+  "tip y":[72,30,79,21,16,13,10,1,1,1,1,1],
+  "tip y back":[226,14],
+  "dips":[18,25,13,40,45,58,38,3,1,1,1,1],
+  "dips back":[139,101],
+  "lid":[90,150],
+  "lid high":[1,1,4,1,79,77,81,1,1,1,1,1],
+  "lid high back":[128,112],
+  "shut":[191,49],
+  "ear":[191,49],
+  "ear x":[1,1,6,1,6,1,228,1,1,1,1,1],
+  "ear x back":[48,192],
+  "ear y":[1,1,1,1,1,204,36,1,1,1,1,1],
+  "ear y back":[240,1],
+  "ear behind":[204,36],
+  "sticker":[226,14],
+  "logo":[226,14],
+  "dusts":[210,30,1,1],
+  "what":[40,60,48,20,3,32,33,3],
+  "deco kind":[177,12,16,15,8,6,5,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
+  "spins":[1,1,1,51,8,41,1,1,31,1,109,1,1,1,1,1],
+  "views":[86,1,15,15,54,41,22,5,1,1,1,1],
+  "lean":[88,1,14,2,2,5,9,1,3,37,1,7,2,3,1,1,1,12,2,2,1,1,1,1,5,2,1,3,1,1,3,1,1,1,1,1,1,1,3,1,1,2,1,2,1,1,1,1,1,1,1,1,1,1,1,1,1,2,1,6,1,1,1,1,2,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
+  "roll":[167,34,20,20,1,1,1,1,1,1,1,1],
+  "shore":[162,6,5,4,5,5,2,51],
+  "views back":[240,1],
+  "pieces deep 2":[1,1,1,1,5,17,25,38,27,44,37,33,11,2,1,1,1],
+  "ice deep 2":[1,1,2,3,2,19,40,28,33,28,35,37,7,3,2,1,1],
+  "pieces deep 4":[1,1,11,54,72,71,30,2,1],
+  "ice deep 4":[1,3,8,70,62,71,21,5,1],
+  "pieces deep 8":[1,11,67,161,1],
+  "fills":[1,217,11,2,2,2,5,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
+  "fill kind":[21,209,8,2,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
+  "fill count":[1,26,20,17,161,16,1,1,1,1,1,1],
+  "fill count back":[240,1],
+  "fill low":[67,163,9,1,1,2,1,1,1,1,1,1,1,1,1,1],
+  "fill high":[1,6,87,118,9,5,2,1,2,3,6,2,1,1,1,1],
+  "ice deep 8":[1,45,127,65,2],
+  "top fills":[214,4,7,7,1,1,3,3,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
+  "cream view":[4,170,12,4,6,26,12,6],
+  "low":[45,1,23,16,51,89,15,1,1,1,1,1],
+  "low back":[94,146],
+  "high":[41,9,32,15,34,29,76,4,1,1,1,1],
+  "high back":[145,95],
+  "wide":[18,28,41,83,56,15,1,1,1,1,1,1],
+  "wide back":[137,103],
+  "ran":[230,1,1,1,1,1,1,3,6,1,1,1,1,1,1,1],
+  "pressed":[222,4,4,1,9,1,1,1],
+  "drizzle":[124,69,38,4,2,4,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
+  "turns":[4,51,29,22,11,6,13,7,66,6,3,4,5,2,3,3,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
+  "run x":[8,22,67,85,42,16,1,1,1,1,1,1],
+  "run x back":[98,142],
+  "run y":[62,93,63,19,3,1,1,1,1,1,1,1],
+  "run y back":[61,179],
+  "foot y back":[96,144],
+  "tip x back":[28,212],
+  "roll back":[113,127],
+  "under":[114,39,58,30,1,1,1,1,1,1,1,1],
+  "under back":[158,82],
+  "special x":[30,1,12,17,36,130,15,1,1,1,1,1],
+  "special x back":[162,78],
+  "special y":[3,3,16,24,36,73,27,57,1,1,1,1],
+  "special y back":[128,112],
+  "scale":[206,1,6,10,7,3,4,4,1,1,1,1],
+  "special roll":[145,2,17,42,30,4,1,1,1,1,1,1],
+  "special roll back":[168,72],
+  "special dips":[143,1,1,1,1,1,1,7,90,1,1,1],
+  "wedge x":[1,13,13,1,1,67,147,1,1,1,1,1],
+  "wedge x back":[107,133],
+  "wedge y":[1,1,1,1,27,160,53,1,1,1,1,1],
+  "wedge y back":[213,27],
+  "wedge behind":[173,67],
+  "slid x":[1,1,1,1,1,1,221,19,1,1,1,1],
+  "slid x back":[161,79],
+  "slid y":[1,1,1,1,87,41,112,1,1,1,1,1],
+  "slid y back":[207,33],
+  "slid roll":[54,14,33,112,27,1,1,1,1,1,1,1],
+  "slid behind":[74,166],
+  "shore top":[1,1,12,37,34,80,51,26,1,1,1,1],
+  "shore top back":[65,175],
+  "slid roll back":[127,113],
+  "scale back":[131,109],
+  "special dips back":[240,1]};
 
 // MARK: colors, mixed the way the game does it
 
@@ -149,6 +459,7 @@ class Boba {
     this.d = d;
     const shape = book.cups[d.cup];
     if (!shape) throw new Error("newer");
+    fillIn(d);
     this.shape = shape;
     // a cup that was turned has pictures of its own: "teddy-bear~3" is the bear, three steps around
     const [base, side = 0] = shape.id.split("~");
